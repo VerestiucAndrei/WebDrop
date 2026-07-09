@@ -1,0 +1,251 @@
+// WebDrop self-hosted server — zero dependencies (Node stdlib only).
+// Replaces Firebase: files on local disk, live text sync via SSE, usage summed
+// from the folder. Access control is the network (Tailscale), not app auth.
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = 8080;
+const HOST = '127.0.0.1'; // localhost only; exposed to the tailnet via `tailscale serve`
+const PUBLIC = path.join(__dirname, 'public');
+const DATA = path.join(__dirname, 'data');
+const UPLOADS = path.join(DATA, 'uploads');
+const CLIP_FILE = path.join(DATA, 'clip.txt');
+const MAX_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB soft cap (UI + upload guard only)
+
+fs.mkdirSync(UPLOADS, { recursive: true });
+
+// In-memory clip cache, written through to disk so text survives a restart.
+let clipText = fs.existsSync(CLIP_FILE) ? fs.readFileSync(CLIP_FILE, 'utf8') : '';
+const sseClients = new Set(); // { res, id }
+
+const CONTENT_TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.ico': 'image/x-icon',
+    '.svg': 'image/svg+xml',
+};
+
+// Reject anything that could escape UPLOADS (path traversal is a trust boundary).
+function safeName(raw) {
+    let name;
+    try {
+        name = decodeURIComponent(raw);
+    } catch {
+        return null;
+    }
+    if (name.includes('/') || name.includes('\\') || name.includes('\0')) return null;
+    if (name !== path.basename(name) || name === '' || name === '.' || name === '..') return null;
+    return name;
+}
+
+function usedBytes() {
+    return fs.readdirSync(UPLOADS).reduce((sum, f) => sum + fs.statSync(path.join(UPLOADS, f)).size, 0);
+}
+
+function sendJson(res, code, obj) {
+    const body = JSON.stringify(obj);
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(body);
+}
+
+function broadcastClip(exceptId) {
+    const payload = `data: ${JSON.stringify(clipText)}\n\n`;
+    for (const client of sseClients) {
+        if (client.id !== exceptId) client.res.write(payload);
+    }
+}
+
+function readBody(req) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => resolve(Buffer.concat(chunks)));
+        req.on('error', reject);
+    });
+}
+
+function serveStatic(req, res) {
+    let urlPath = decodeURIComponent(req.url.split('?')[0]);
+    if (urlPath === '/') urlPath = '/index.html';
+    // Resolve inside PUBLIC and confirm it didn't escape.
+    const filePath = path.join(PUBLIC, urlPath);
+    if (!filePath.startsWith(PUBLIC)) {
+        res.writeHead(403).end('Forbidden');
+        return;
+    }
+    fs.stat(filePath, (err, stat) => {
+        if (err || !stat.isFile()) {
+            res.writeHead(404).end('Not found');
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': CONTENT_TYPES[path.extname(filePath)] || 'application/octet-stream' });
+        fs.createReadStream(filePath).pipe(res);
+    });
+}
+
+const server = http.createServer(async (req, res) => {
+    const url = req.url.split('?')[0];
+
+    // ---- Clipboard text ----
+    if (url === '/api/clip' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(clipText);
+        return;
+    }
+
+    if (url === '/api/clip' && req.method === 'POST') {
+        const body = await readBody(req);
+        clipText = body.toString('utf8');
+        fs.writeFile(CLIP_FILE, clipText, () => {});
+        broadcastClip(req.headers['x-client-id']);
+        res.writeHead(204).end();
+        return;
+    }
+
+    if (url === '/api/clip/stream' && req.method === 'GET') {
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+        });
+        const client = { res, id: req.headers['x-client-id'] || crypto.randomUUID() };
+        sseClients.add(client);
+        res.write(`data: ${JSON.stringify(clipText)}\n\n`); // send current state immediately
+        const keepAlive = setInterval(() => res.write(': ping\n\n'), 25000);
+        req.on('close', () => {
+            clearInterval(keepAlive);
+            sseClients.delete(client);
+        });
+        return;
+    }
+
+    // ---- Files ----
+    if (url === '/api/files' && req.method === 'GET') {
+        const files = fs.readdirSync(UPLOADS).map((name) => ({
+            name,
+            size: fs.statSync(path.join(UPLOADS, name)).size,
+        }));
+        const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+        sendJson(res, 200, { files, totalBytes, maxBytes: MAX_BYTES });
+        return;
+    }
+
+    if (url.startsWith('/api/files/')) {
+        const name = safeName(url.slice('/api/files/'.length));
+        if (!name) {
+            res.writeHead(400).end('Bad file name');
+            return;
+        }
+        const filePath = path.join(UPLOADS, name);
+
+        if (req.method === 'PUT') {
+            const incoming = Number(req.headers['content-length']) || 0;
+            if (incoming + usedBytes() > MAX_BYTES) {
+                res.writeHead(413).end('Not enough free space');
+                return;
+            }
+            const out = fs.createWriteStream(filePath);
+            req.pipe(out);
+            out.on('finish', () => res.writeHead(204).end());
+            out.on('error', () => res.writeHead(500).end('Write failed'));
+            return;
+        }
+
+        if (req.method === 'GET') {
+            fs.stat(filePath, (err, stat) => {
+                if (err || !stat.isFile()) {
+                    res.writeHead(404).end('Not found');
+                    return;
+                }
+                res.writeHead(200, {
+                    'Content-Type': 'application/octet-stream',
+                    'Content-Disposition': `attachment; filename="${name}"`,
+                    'Content-Length': stat.size,
+                });
+                fs.createReadStream(filePath).pipe(res);
+            });
+            return;
+        }
+
+        if (req.method === 'DELETE') {
+            fs.unlink(filePath, (err) => {
+                if (err) {
+                    res.writeHead(404).end('Not found');
+                    return;
+                }
+                res.writeHead(204).end();
+            });
+            return;
+        }
+    }
+
+    // ---- Static frontend ----
+    if (req.method === 'GET') {
+        serveStatic(req, res);
+        return;
+    }
+
+    res.writeHead(404).end('Not found');
+});
+
+if (process.argv.includes('--selftest')) {
+    selftest();
+} else {
+    server.listen(PORT, HOST, () => {
+        console.log(`WebDrop running at http://${HOST}:${PORT}`);
+        console.log(`Expose to your tailnet with:  tailscale serve --bg ${PORT}`);
+    });
+}
+
+// ---- Self-check: boots on an ephemeral port and exercises the API end-to-end. ----
+function selftest() {
+    server.listen(0, '127.0.0.1', async () => {
+        const base = `http://127.0.0.1:${server.address().port}`;
+        // Close the server and let sockets settle before exiting; otherwise libuv
+        // asserts on a handle mid-close (Windows + fetch keep-alive sockets).
+        const finish = (code) => {
+            server.close();
+            process.exitCode = code;
+            setTimeout(() => process.exit(code), 200).unref();
+        };
+        const assert = (cond, msg) => {
+            if (!cond) {
+                console.error('FAIL:', msg);
+                finish(1);
+            }
+            console.log('ok:', msg);
+        };
+        try {
+            // clip round-trip
+            await fetch(`${base}/api/clip`, { method: 'POST', body: 'hello world' });
+            assert((await (await fetch(`${base}/api/clip`)).text()) === 'hello world', 'clip POST/GET round-trips');
+
+            // file upload -> list -> download -> delete
+            const payload = crypto.randomBytes(1024);
+            await fetch(`${base}/api/files/selftest.bin`, { method: 'PUT', body: payload });
+            const list = await (await fetch(`${base}/api/files`)).json();
+            const entry = list.files.find((f) => f.name === 'selftest.bin');
+            assert(entry && entry.size === 1024, 'uploaded file appears in list with correct size');
+            const got = Buffer.from(await (await fetch(`${base}/api/files/selftest.bin`)).arrayBuffer());
+            assert(got.equals(payload), 'download returns identical bytes');
+            await fetch(`${base}/api/files/selftest.bin`, { method: 'DELETE' });
+            const after = await (await fetch(`${base}/api/files`)).json();
+            assert(!after.files.some((f) => f.name === 'selftest.bin'), 'delete removes the file');
+
+            // path traversal rejected
+            assert((await fetch(`${base}/api/files/..%2f..%2fserver.js`)).status === 400, 'traversal name rejected');
+
+            console.log('\nAll self-tests passed.');
+            finish(0);
+        } catch (err) {
+            console.error('Self-test error:', err);
+            finish(1);
+        }
+    });
+}
