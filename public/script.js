@@ -34,10 +34,20 @@ textArea.addEventListener('input', () => {
 });
 
 // Receive remote edits (and the initial value) via Server-Sent Events.
-const stream = new EventSource('/api/clip/stream');
+// clientId rides in the query string, not a header: EventSource can't set headers,
+// so this is the only way the server can skip echoing our own edits back to us.
+const stream = new EventSource('/api/clip/stream?clientId=' + clientId);
 stream.onmessage = (e) => {
     const incoming = JSON.parse(e.data);
-    if (textArea.value !== incoming) textArea.value = incoming;
+    if (textArea.value === incoming) return;
+    const { selectionStart, selectionEnd } = textArea;
+    textArea.value = incoming;
+    // ponytail: naive caret restore — clamps to new length, doesn't re-map offsets
+    // across the edit. Fine for a personal 2-device tool; diff-remap if it annoys.
+    textArea.setSelectionRange(
+        Math.min(selectionStart, incoming.length),
+        Math.min(selectionEnd, incoming.length)
+    );
 };
 
 // ---- Files ----
@@ -88,7 +98,7 @@ window.loadFiles = function () {
 
             // Create filename element
             const nameSpan = document.createElement('span');
-            nameSpan.textContent = file.name;
+            nameSpan.textContent = `${file.name} — ${formatSize(file.size)}`;
 
             // Button Group
             const buttonGroup = document.createElement('div');
@@ -99,7 +109,12 @@ window.loadFiles = function () {
             const downloadButton = document.createElement('button');
             downloadButton.textContent = "Download";
             downloadButton.onclick = () => {
-                window.open('/api/files/' + encodeURIComponent(file.name), '_blank');
+                // Anchor + download attr instead of window.open('_blank') so no blank
+                // tab flashes; server sends Content-Disposition: attachment.
+                const a = document.createElement('a');
+                a.href = '/api/files/' + encodeURIComponent(file.name);
+                a.download = file.name;
+                a.click();
             };
 
             // Create delete button
@@ -153,6 +168,14 @@ window.uploadFile = function () {
     xhr.onerror = () => statusText.innerText = "Error: upload failed";
     xhr.send(file);
 };
+
+// Human-readable byte count for the file list.
+function formatSize(bytes) {
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let n = bytes, i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
 
 // Update the "Total Usage" bar.
 function updateUsage(totalBytes, maxBytes) {

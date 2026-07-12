@@ -114,7 +114,10 @@ const server = http.createServer(async (req, res) => {
             'Cache-Control': 'no-cache',
             'Connection': 'keep-alive',
         });
-        const client = { res, id: req.headers['x-client-id'] || crypto.randomUUID() };
+        // EventSource can't send headers, so the stream carries clientId in the query
+        // string; matching it against the POST's X-Client-Id is what suppresses self-echo.
+        const streamId = new URL(req.url, `http://${HOST}`).searchParams.get('clientId');
+        const client = { res, id: streamId || crypto.randomUUID() };
         sseClients.add(client);
         res.write(`data: ${JSON.stringify(clipText)}\n\n`); // send current state immediately
         const keepAlive = setInterval(() => res.write(': ping\n\n'), 25000);
@@ -150,10 +153,26 @@ const server = http.createServer(async (req, res) => {
                 res.writeHead(413).end('Not enough free space');
                 return;
             }
-            const out = fs.createWriteStream(filePath);
+            // Write to a temp file and rename on success so an interrupted upload
+            // can't truncate/destroy an existing same-name file (rename within one
+            // filesystem is atomic). Temp lives in DATA, not UPLOADS, so a crash-
+            // orphaned temp never shows up in the listing or usage total.
+            const tmpPath = path.join(DATA, `.upload-${crypto.randomUUID()}.tmp`);
+            const out = fs.createWriteStream(tmpPath);
+            const cleanup = () => fs.unlink(tmpPath, () => {});
+            let aborted = false;
             req.pipe(out);
-            out.on('finish', () => res.writeHead(204).end());
-            out.on('error', () => res.writeHead(500).end('Write failed'));
+            req.on('aborted', () => { aborted = true; out.destroy(); cleanup(); });
+            out.on('error', () => { cleanup(); res.writeHead(500).end('Write failed'); });
+            out.on('finish', () => {
+                // 'finish' also fires when the client aborts (out closes cleanly);
+                // the abort flag tells a truncated stream apart from a complete one.
+                if (aborted) { cleanup(); return; }
+                fs.rename(tmpPath, filePath, (err) => {
+                    if (err) { cleanup(); res.writeHead(500).end('Write failed'); return; }
+                    res.writeHead(204).end();
+                });
+            });
             return;
         }
 
