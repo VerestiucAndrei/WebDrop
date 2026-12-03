@@ -54,11 +54,17 @@ function sendJson(res, code, obj) {
     res.end(body);
 }
 
-function broadcastClip(exceptId) {
-    const payload = `data: ${JSON.stringify(clipText)}\n\n`;
+function broadcast(payload, exceptId) {
     for (const client of sseClients) {
         if (client.id !== exceptId) client.res.write(payload);
     }
+}
+
+// Tells open pages to re-fetch the file list (uploads also arrive from outside the
+// page, e.g. the iOS share-sheet Shortcut). The data line is required: EventSource
+// silently drops events whose data is empty.
+function broadcastFilesChanged() {
+    broadcast('event: files\ndata: changed\n\n');
 }
 
 function readBody(req) {
@@ -103,7 +109,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         clipText = body.toString('utf8');
         fs.writeFile(CLIP_FILE, clipText, () => {});
-        broadcastClip(req.headers['x-client-id']);
+        broadcast(`data: ${JSON.stringify(clipText)}\n\n`, req.headers['x-client-id']);
         res.writeHead(204).end();
         return;
     }
@@ -171,6 +177,7 @@ const server = http.createServer(async (req, res) => {
                 fs.rename(tmpPath, filePath, (err) => {
                     if (err) { cleanup(); res.writeHead(500).end('Write failed'); return; }
                     res.writeHead(204).end();
+                    broadcastFilesChanged();
                 });
             });
             return;
@@ -199,6 +206,7 @@ const server = http.createServer(async (req, res) => {
                     return;
                 }
                 res.writeHead(204).end();
+                broadcastFilesChanged();
             });
             return;
         }

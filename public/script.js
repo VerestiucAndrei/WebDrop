@@ -49,6 +49,11 @@ stream.onmessage = (e) => {
         Math.min(selectionEnd, incoming.length)
     );
 };
+// The file list refreshes only from the server: on every upload/delete (from any
+// device, including the iOS Shortcut) and on every (re)connect, which also covers
+// iOS resuming a suspended tab and any events missed while disconnected.
+stream.addEventListener('files', () => loadFiles());
+stream.onopen = () => loadFiles();
 
 // ---- Files ----
 window.deleteFile = function (fileName) {
@@ -57,7 +62,6 @@ window.deleteFile = function (fileName) {
     fetch('/api/files/' + encodeURIComponent(fileName), { method: 'DELETE' })
         .then((res) => {
             if (!res.ok) throw new Error('delete failed');
-            loadFiles();
             alert("File deleted successfully");
         })
         .catch((err) => alert("Error deleting: " + err.message));
@@ -156,7 +160,6 @@ window.uploadFile = function () {
     xhr.onload = () => {
         if (xhr.status === 204) {
             statusText.innerText = "Upload Complete!";
-            loadFiles();
             alert("File uploaded successfuly");
             fileInput.value = "";
         } else {
@@ -183,5 +186,3 @@ function updateUsage(totalBytes, maxBytes) {
     document.getElementById('usageStat').innerText = gb + " GB";
     document.getElementById('usageBar').style.width = (totalBytes / maxBytes * 100) + "%";
 }
-
-loadFiles();
