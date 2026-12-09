@@ -6,6 +6,10 @@ A personal, self-hosted cloud clipboard and file vault. A shared text box syncs 
 
 It is one static page served by a small Node.js server with **zero dependencies**, reached privately over a [Tailscale](https://tailscale.com/) tailnet.
 
+![Text typed on a laptop appears on an iPhone, and a file uploaded from the iPhone appears on the laptop without a refresh](docs/demo.gif)
+
+*Left: laptop browser. Right: iPhone. Text typed on the laptop shows up on the phone as you type, and a file uploaded from the phone appears on the laptop the moment the upload finishes.*
+
 ## How it works
 
 * **Frontend:** `public/index.html` + `public/script.js`, plain HTML/CSS and vanilla JavaScript. No framework, no build step.
