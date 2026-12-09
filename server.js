@@ -13,7 +13,9 @@ const PUBLIC = path.join(__dirname, 'public');
 const DATA = path.join(__dirname, 'data');
 const UPLOADS = path.join(DATA, 'uploads');
 const CLIP_FILE = path.join(DATA, 'clip.txt');
-const MAX_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB soft cap (UI + upload guard only)
+// Uploads are refused once they'd leave less than this free on the disk, so a full
+// vault can never starve the OS (logs, tailscaled) of space on the shared volume.
+const RESERVE_BYTES = 2 * 1024 ** 3;
 
 fs.mkdirSync(UPLOADS, { recursive: true });
 
@@ -44,8 +46,10 @@ function safeName(raw) {
     return name;
 }
 
-function usedBytes() {
-    return fs.readdirSync(UPLOADS).reduce((sum, f) => sum + fs.statSync(path.join(UPLOADS, f)).size, 0);
+// Space uploads may still use: the disk's free space minus the OS reserve.
+function spareBytes() {
+    const { bavail, bsize } = fs.statfsSync(DATA);
+    return Math.max(0, bavail * bsize - RESERVE_BYTES);
 }
 
 function sendJson(res, code, obj) {
@@ -141,7 +145,7 @@ const server = http.createServer(async (req, res) => {
             size: fs.statSync(path.join(UPLOADS, name)).size,
         }));
         const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-        sendJson(res, 200, { files, totalBytes, maxBytes: MAX_BYTES });
+        sendJson(res, 200, { files, totalBytes, maxBytes: totalBytes + spareBytes() });
         return;
     }
 
@@ -155,7 +159,7 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'PUT') {
             const incoming = Number(req.headers['content-length']) || 0;
-            if (incoming + usedBytes() > MAX_BYTES) {
+            if (incoming > spareBytes()) {
                 res.writeHead(413).end('Not enough free space');
                 return;
             }
@@ -264,6 +268,20 @@ function selftest() {
             await fetch(`${base}/api/files/selftest.bin`, { method: 'DELETE' });
             const after = await (await fetch(`${base}/api/files`)).json();
             assert(!after.files.some((f) => f.name === 'selftest.bin'), 'delete removes the file');
+
+            // upload bigger than the disk's spare space is refused before any body is read
+            const tooBig = await new Promise((resolve, reject) => {
+                const r = http.request(`${base}/api/files/huge.bin`, { method: 'PUT', headers: { 'Content-Length': String(1e15) } }, (res) => {
+                    resolve(res.statusCode);
+                    r.destroy();
+                });
+                r.on('error', reject);
+                // Without the guard the server would wait for 1 PB of body, so time out instead of hanging.
+                r.setTimeout(2000, () => r.destroy(new Error('no 413: oversized upload was accepted')));
+                r.end();
+            });
+            assert(tooBig === 413, 'upload larger than free disk space rejected');
+            assert(after.maxBytes >= after.totalBytes, 'maxBytes reports used + spare space');
 
             // path traversal rejected
             assert((await fetch(`${base}/api/files/..%2f..%2fserver.js`)).status === 400, 'traversal name rejected');
