@@ -180,9 +180,10 @@ function formatSize(bytes) {
     return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
 }
 
-// Update the "Total Usage" bar.
+// Update the usage bar. maxBytes = used + what the disk can still take, so it moves
+// with real free space rather than a fixed cap.
 function updateUsage(totalBytes, maxBytes) {
-    const gb = (totalBytes / (1024 * 1024 * 1024)).toFixed(4);
-    document.getElementById('usageStat').innerText = gb + " GB";
-    document.getElementById('usageBar').style.width = (totalBytes / maxBytes * 100) + "%";
+    document.getElementById('usageStat').innerText = formatSize(totalBytes);
+    document.getElementById('usageMax').innerText = formatSize(maxBytes);
+    document.getElementById('usageBar').style.width = (maxBytes ? totalBytes / maxBytes * 100 : 100) + "%";
 }
