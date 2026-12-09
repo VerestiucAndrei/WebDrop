@@ -1,4 +1,4 @@
-// WebDrop frontend — talks to the local self-hosted server (no Firebase, no auth).
+// WebDrop frontend — talks to the self-hosted server over fetch + SSE (no auth; access is the tailnet).
 
 // Unique per-browser id so the server can skip echoing our own text edits back.
 const clientId = crypto.randomUUID();

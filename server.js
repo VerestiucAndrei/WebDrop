@@ -1,6 +1,6 @@
 // WebDrop self-hosted server — zero dependencies (Node stdlib only).
-// Replaces Firebase: files on local disk, live text sync via SSE, usage summed
-// from the folder. Access control is the network (Tailscale), not app auth.
+// Files on local disk, live text sync via SSE, usage summed from the folder.
+// Access control is the network (Tailscale), not app auth.
 
 const http = require('http');
 const fs = require('fs');

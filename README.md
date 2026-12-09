@@ -1,77 +1,85 @@
 # WebDrop
 
-This repository contains WebDrop, a serverless web application designed to synchronize clipboard text and transfer files between PC and mobile devices. It acts as a real-time shared clipboard and a personal cloud file vault with a 5GB capacity limit.
+A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload, download and delete files (5 GB soft cap) from any of them.
 
-### Project Architecture
+It is one static page served by a small Node.js server with **zero dependencies**, reached privately over a [Tailscale](https://tailscale.com/) tailnet.
 
-* [Frontend Client] - HTML/CSS and Vanilla JavaScript (ES6+)
-* [Backend Services] - Google Firebase (Auth, Database, Storage)
+## How it works
 
-## Live Site
+* **Frontend:** `public/index.html` + `public/script.js`, plain HTML/CSS and vanilla JavaScript. No framework, no build step.
+* **Backend:** `server.js`, Node.js standard library only.
+  * **Text sync:** edits are POSTed to the server and pushed to every open page over Server-Sent Events. The text is saved to `data/clip.txt`, so it survives a restart.
+  * **Files:** stored on disk in `data/uploads/`. Uploads stream to a temp file first and are moved into place only once complete, so an interrupted upload can't damage an existing file. Every upload or delete tells all open pages to refresh their file list.
+* **Access control:** the server listens on `127.0.0.1` only and is exposed to your tailnet with `tailscale serve`. There is no login: any device on your tailnet can use it, and nothing outside it can reach it.
 
-You can access the live application [here](https://webdrop-45d42.web.app/).
+## Running it
 
-## Project Description
+Requirements: Node.js 18+ and Tailscale on the host machine.
 
-WebDrop operates entirely on a serverless architecture, bypassing the need for a traditional Node.js or Python backend. 
+```sh
+git clone https://github.com/VerestiucAndrei/WebDrop.git
+cd WebDrop
+node server.js                # serves on http://127.0.0.1:8080
+tailscale serve --bg 8080     # HTTPS on your tailnet: https://<machine>.<tailnet>.ts.net
+```
 
-* **Text and File Synchronization**: Utilizes Firebase Realtime Database listeners (`onValue`) to instantly reflect clipboard changes and file uploads across all active sessions without requiring page reloads.
-* **File Vault**: Uses file transfers with a 5 GB total cloud storage limit. The client chunks the file and sends it directly to Firebase Cloud Storage.
+Then open the `ts.net` address from any device signed in to the same tailnet. All data lives in `data/` (gitignored), so back that folder up.
 
-### Main Frameworks
+### Keep it running (Linux, systemd)
 
-* **Vanilla JavaScript (ES6+)**
-* **Firebase Realtime Database**
-* **Firebase Cloud Storage**
-* **Firebase Authentication**
+Create `/etc/systemd/system/webdrop.service`, adjusting the user and path:
 
-## Installation Guide
+```ini
+[Unit]
+Description=WebDrop
+After=network-online.target
+Wants=network-online.target
 
-To set up and run this project yourself, follow these steps:
+[Service]
+User=webdrop
+WorkingDirectory=/opt/webdrop
+ExecStart=/usr/bin/node server.js
+Restart=always
 
-1. Download or clone this code to your computer.
-2. Go to the [Firebase Console](https://console.firebase.google.com/) and create a new project.
-3. In your Firebase project, turn on **Authentication** (choose Email/Password), **Realtime Database**, and **Storage**.
-4. Secure your data by updating the security rules. First, create a user account in the Authentication tab and copy your unique User ID (UID).
-   * Go to **Realtime Database > Rules**, replace the existing text with this, enter your UID in the specified field, and hit publish:
-     ```json
-     {
-       "rules": {
-         ".read": "auth != null && auth.uid == 'YOUR_UID_HERE'",
-         ".write": "auth != null && auth.uid == 'YOUR_UID_HERE'"
-       }
-     }
-     ```
-   * Go to **Storage > Rules**, replace the existing text with this, enter your UID in the specified field, and hit publish:
-     ```javascript
-     rules_version = '2';
-     service firebase.storage {
-       match /b/{bucket}/o {
-         match /{allPaths=**} {
-           allow read, write: if request.auth != null && request.auth.uid == 'YOUR_UID_HERE';
-         }
-       }
-     }
-     ```
-5. Find your project settings in Firebase and copy your configuration keys.
-6. Open the `script.js` file in the code and replace the `firebaseConfig` section with your keys:
-   ```javascript
-   const firebaseConfig = {
-       apiKey: "YOUR_API_KEY",
-       authDomain: "YOUR_PROJECT.firebaseapp.com",
-       databaseURL: "YOUR_DATABASE_URL",
-       projectId: "YOUR_PROJECT_ID",
-       storageBucket: "YOUR_PROJECT.firebasestorage.app"
-   };
-   ```
-7. To put the app on the internet, download Node.js and open your computer's terminal (command prompt).
-8. Type `npm install -g firebase-tools` to install the required tools.
-9. Type `firebase login` to sign into your Google account.
-10. Type `firebase init` to link the folder to your project, and finally `firebase deploy` to send the website to the live internet.
+[Install]
+WantedBy=multi-user.target
+```
 
-## Helpful Links
-* [Firebase Documentation](https://firebase.google.com/docs)
-* [Firebase JavaScript API Reference](https://firebase.google.com/docs/reference/js)
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now webdrop
+```
+
+To update: `git pull && sudo systemctl restart webdrop`.
+
+### Self-test
+
+```sh
+node server.js --selftest
+```
+
+This starts the server on a random port and checks the text round trip, upload, list, download, delete, and that path-traversal file names are rejected. It writes to the real `data/` folder (it overwrites the clipboard text), so don't run it on a server holding data you care about.
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` / `POST` | `/api/clip` | Read / replace the shared text |
+| `GET` | `/api/clip/stream` | SSE stream of text updates, plus `files` events when the file list changes |
+| `GET` | `/api/files` | List files with sizes, plus `totalBytes` and `maxBytes` |
+| `PUT` | `/api/files/:name` | Upload a file; the request body is the raw file bytes |
+| `GET` / `DELETE` | `/api/files/:name` | Download / delete a file |
+
+## Sharing from iOS
+
+iOS Safari can't act as a share target, so sharing to WebDrop uses an iOS Shortcut with **Show in Share Sheet** turned on. For each shared file it does:
+
+1. **Get Details of Files** → Name, then build the file name as `Name.File Extension` with a **Text** action.
+2. **URL Encode** the file name.
+3. **Get Contents of URL** with `https://<machine>.<tailnet>.ts.net/api/files/<encoded name>`, method **PUT**, Request Body **File** (the shared file).
+4. Optional: **Count** the characters in the response and show an alert if it's greater than 0. A successful upload returns an empty response, while errors such as "Not enough free space" come back as text.
+
+The phone needs Tailscale connected (turn on VPN On Demand). The Shortcut relies on `PUT /api/files/:name` accepting the raw file as the body, so keep that endpoint's contract stable.
 
 ## License
 
