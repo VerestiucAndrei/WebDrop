@@ -6,11 +6,14 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 
 const PORT = 8080;
 const HOST = '127.0.0.1'; // localhost only; exposed to the tailnet via `tailscale serve`
 const PUBLIC = path.join(__dirname, 'public');
-const DATA = path.join(__dirname, 'data');
+const SELFTEST = process.argv.includes('--selftest');
+// The self-test gets a throwaway data dir so it can never clobber real files or text.
+const DATA = SELFTEST ? fs.mkdtempSync(path.join(os.tmpdir(), 'webdrop-selftest-')) : path.join(__dirname, 'data');
 const UPLOADS = path.join(DATA, 'uploads');
 const CLIP_FILE = path.join(DATA, 'clip.txt');
 // Uploads are refused once they'd leave less than this free on the disk, so a full
@@ -81,11 +84,20 @@ function readBody(req) {
 }
 
 function serveStatic(req, res) {
-    let urlPath = decodeURIComponent(req.url.split('?')[0]);
+    let urlPath;
+    try {
+        urlPath = decodeURIComponent(req.url.split('?')[0]);
+    } catch {
+        // Thrown inside the async request handler this would be an unhandled
+        // rejection, which terminates the process.
+        res.writeHead(400).end('Bad URL');
+        return;
+    }
     if (urlPath === '/') urlPath = '/index.html';
-    // Resolve inside PUBLIC and confirm it didn't escape.
+    // Resolve inside PUBLIC and confirm it didn't escape. The trailing separator stops a
+    // sibling such as `public-old/` from passing a bare prefix check.
     const filePath = path.join(PUBLIC, urlPath);
-    if (!filePath.startsWith(PUBLIC)) {
+    if (!filePath.startsWith(PUBLIC + path.sep)) {
         res.writeHead(403).end('Forbidden');
         return;
     }
@@ -110,6 +122,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url === '/api/clip' && req.method === 'POST') {
+        // A plain text POST is a "simple" cross-origin request (no CORS preflight), so any
+        // website open on a tailnet device could overwrite the text. Requiring a custom
+        // header forces a preflight this server never approves. PUT/DELETE are always
+        // preflighted, which is why the file routes (and the iOS Shortcut) need no header.
+        if (!req.headers['x-client-id']) {
+            res.writeHead(403).end('Missing X-Client-Id header');
+            return;
+        }
         const body = await readBody(req);
         clipText = body.toString('utf8');
         fs.writeFile(CLIP_FILE, clipText, () => {});
@@ -193,9 +213,13 @@ const server = http.createServer(async (req, res) => {
                     res.writeHead(404).end('Not found');
                     return;
                 }
+                // RFC 5987 filename*: a raw name with a character outside Latin-1 (ă, emoji)
+                // makes Node throw ERR_INVALID_CHAR and takes the whole process down.
+                // encodeURIComponent leaves ' ( ) * unescaped, but attr-char forbids them.
+                const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
                 res.writeHead(200, {
                     'Content-Type': 'application/octet-stream',
-                    'Content-Disposition': `attachment; filename="${name}"`,
+                    'Content-Disposition': `attachment; filename*=UTF-8''${encoded}`,
                     'Content-Length': stat.size,
                 });
                 fs.createReadStream(filePath).pipe(res);
@@ -225,7 +249,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404).end('Not found');
 });
 
-if (process.argv.includes('--selftest')) {
+if (SELFTEST) {
     selftest();
 } else {
     server.listen(PORT, HOST, () => {
@@ -236,38 +260,51 @@ if (process.argv.includes('--selftest')) {
 
 // ---- Self-check: boots on an ephemeral port and exercises the API end-to-end. ----
 function selftest() {
+    const assert = require('assert');
     server.listen(0, '127.0.0.1', async () => {
         const base = `http://127.0.0.1:${server.address().port}`;
         // Close the server and let sockets settle before exiting; otherwise libuv
         // asserts on a handle mid-close (Windows + fetch keep-alive sockets).
         const finish = (code) => {
             server.close();
+            fs.rmSync(DATA, { recursive: true, force: true });
             process.exitCode = code;
             setTimeout(() => process.exit(code), 200).unref();
         };
-        const assert = (cond, msg) => {
-            if (!cond) {
-                console.error('FAIL:', msg);
-                finish(1);
-            }
+        // assert throws, so the first failure lands in the catch below and stops the run.
+        const check = (cond, msg) => {
+            assert.ok(cond, msg);
             console.log('ok:', msg);
         };
+        const clip = async () => (await fetch(`${base}/api/clip`)).text();
         try {
             // clip round-trip
-            await fetch(`${base}/api/clip`, { method: 'POST', body: 'hello world' });
-            assert((await (await fetch(`${base}/api/clip`)).text()) === 'hello world', 'clip POST/GET round-trips');
+            await fetch(`${base}/api/clip`, { method: 'POST', headers: { 'X-Client-Id': 'selftest' }, body: 'hello world' });
+            check((await clip()) === 'hello world', 'clip POST/GET round-trips');
+
+            // A cross-site form/fetch can't set custom headers without a preflight, so a
+            // POST lacking X-Client-Id is what another website would send.
+            const forged = await fetch(`${base}/api/clip`, { method: 'POST', body: 'overwritten' });
+            check(forged.status === 403 && (await clip()) === 'hello world', 'clip POST without X-Client-Id rejected');
 
             // file upload -> list -> download -> delete
             const payload = crypto.randomBytes(1024);
             await fetch(`${base}/api/files/selftest.bin`, { method: 'PUT', body: payload });
             const list = await (await fetch(`${base}/api/files`)).json();
             const entry = list.files.find((f) => f.name === 'selftest.bin');
-            assert(entry && entry.size === 1024, 'uploaded file appears in list with correct size');
+            check(entry && entry.size === 1024, 'uploaded file appears in list with correct size');
             const got = Buffer.from(await (await fetch(`${base}/api/files/selftest.bin`)).arrayBuffer());
-            assert(got.equals(payload), 'download returns identical bytes');
+            check(got.equals(payload), 'download returns identical bytes');
             await fetch(`${base}/api/files/selftest.bin`, { method: 'DELETE' });
             const after = await (await fetch(`${base}/api/files`)).json();
-            assert(!after.files.some((f) => f.name === 'selftest.bin'), 'delete removes the file');
+            check(!after.files.some((f) => f.name === 'selftest.bin'), 'delete removes the file');
+
+            // non-Latin-1 names (diacritics, emoji from a phone) must survive the download header
+            const odd = 'poză (1) 📷.txt';
+            await fetch(`${base}/api/files/${encodeURIComponent(odd)}`, { method: 'PUT', body: 'x' });
+            const dl = await fetch(`${base}/api/files/${encodeURIComponent(odd)}`);
+            const sent = decodeURIComponent((dl.headers.get('content-disposition') || '').split("''")[1] || '');
+            check(dl.status === 200 && sent === odd, 'non-ASCII file name downloads with its name intact');
 
             // upload bigger than the disk's spare space is refused before any body is read
             const tooBig = await new Promise((resolve, reject) => {
@@ -280,11 +317,17 @@ function selftest() {
                 r.setTimeout(2000, () => r.destroy(new Error('no 413: oversized upload was accepted')));
                 r.end();
             });
-            assert(tooBig === 413, 'upload larger than free disk space rejected');
-            assert(after.maxBytes >= after.totalBytes, 'maxBytes reports used + spare space');
+            check(tooBig === 413, 'upload larger than free disk space rejected');
+            check(after.maxBytes >= after.totalBytes, 'maxBytes reports used + spare space');
 
             // path traversal rejected
-            assert((await fetch(`${base}/api/files/..%2f..%2fserver.js`)).status === 400, 'traversal name rejected');
+            check((await fetch(`${base}/api/files/..%2f..%2fserver.js`)).status === 400, 'traversal name rejected');
+
+            check((await fetch(`${base}/`)).status === 200, 'index page served');
+
+            // a broken percent-escape must be a 400, not an exception that kills the process
+            check((await fetch(`${base}/%E0%A4%A`)).status === 400, 'malformed URL rejected');
+            check((await fetch(`${base}/api/clip`)).ok, 'server still up after malformed URL');
 
             console.log('\nAll self-tests passed.');
             finish(0);

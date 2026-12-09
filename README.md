@@ -1,8 +1,14 @@
 # WebDrop
 
+[![Self-test](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml/badge.svg)](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml)
+
 A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload, download and delete files from any of them, using whatever disk space the host has.
 
 It is one static page served by a small Node.js server with **zero dependencies**, reached privately over a [Tailscale](https://tailscale.com/) tailnet.
+
+![Text typed on a laptop appears on an iPhone, and a file uploaded from the iPhone appears on the laptop without a refresh](docs/demo.gif)
+
+*Left: laptop browser. Right: iPhone. Text typed on the laptop shows up on the phone as you type, and a file uploaded from the phone appears on the laptop the moment the upload finishes.*
 
 ## How it works
 
@@ -10,11 +16,11 @@ It is one static page served by a small Node.js server with **zero dependencies*
 * **Backend:** `server.js`, Node.js standard library only.
   * **Text sync:** edits are POSTed to the server and pushed to every open page over Server-Sent Events. The text is saved to `data/clip.txt`, so it survives a restart.
   * **Files:** stored on disk in `data/uploads/`. Uploads stream to a temp file first and are moved into place only once complete, so an interrupted upload can't damage an existing file. Every upload or delete tells all open pages to refresh their file list. Uploads are refused if they would leave less than 2 GB free on the disk, so the vault can't fill up the operating system's space.
-* **Access control:** the server listens on `127.0.0.1` only and is exposed to your tailnet with `tailscale serve`. There is no login: any device on your tailnet can use it, and nothing outside it can reach it.
+* **Access control:** the server listens on `127.0.0.1` only and is exposed to your tailnet with `tailscale serve`. There is no login: any device on your tailnet can use it, and nothing outside it can reach it. Text edits must carry an `X-Client-Id` header, which a browser won't let another website send, so a page open on one of your devices can't overwrite your text.
 
 ## Running it
 
-Requirements: Node.js 18+ and Tailscale on the host machine.
+Requirements: Node.js 20+ and Tailscale on the host machine.
 
 ```sh
 git clone https://github.com/VerestiucAndrei/WebDrop.git
@@ -58,13 +64,26 @@ To update: `git pull && sudo systemctl restart webdrop`.
 node server.js --selftest
 ```
 
-This starts the server on a random port and checks the text round trip, upload, list, download, delete, and that path-traversal file names are rejected. It writes to the real `data/` folder (it overwrites the clipboard text), so don't run it on a server holding data you care about.
+This starts the server on a random port with a throwaway data folder and checks, end to end:
+
+* text round trip, and that a text edit without `X-Client-Id` is refused;
+* upload, list, download and delete, including a file name with diacritics and an emoji;
+* that an upload bigger than the free disk space is refused before any of it is read;
+* that path-traversal file names and malformed URLs are rejected without crashing the server.
+
+It never touches the real `data/` folder, so it's safe to run anywhere. CI runs it on every push and pull request.
+
+## Design decisions and limitations
+
+* **No login, on purpose.** It is a single-user tool, and Tailscale already authenticates every device. Adding accounts would add attack surface without adding protection.
+* **Zero dependencies.** There is no `package.json` and nothing to `npm install`. Nothing needs auditing or patching, and deploying is just `git pull` and a restart.
+* **Last writer wins.** Every edit sends the whole text, debounced by 200 ms. If two devices edit at the same moment, the later edit wins. That's fine for one person moving text between devices; real-time collaboration would need OT or CRDTs.
 
 ## API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` / `POST` | `/api/clip` | Read / replace the shared text |
+| `GET` / `POST` | `/api/clip` | Read / replace the shared text (`POST` needs an `X-Client-Id` header) |
 | `GET` | `/api/clip/stream` | SSE stream of text updates, plus `files` events when the file list changes |
 | `GET` | `/api/files` | List files with sizes, plus `totalBytes` and `maxBytes` (used + remaining upload space) |
 | `PUT` | `/api/files/:name` | Upload a file; the request body is the raw file bytes |
