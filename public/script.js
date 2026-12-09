@@ -3,7 +3,6 @@
 // Unique per-browser id so the server can skip echoing our own text edits back.
 const clientId = crypto.randomUUID();
 
-// Refresh page function
 window.refreshApp = function () {
     const btn = document.getElementById('refreshButton');
 
@@ -59,10 +58,10 @@ stream.onopen = () => loadFiles();
 window.deleteFile = function (fileName) {
     if (!confirm(`Are you sure you want to delete ${fileName}?`)) return;
 
+    // No success message: the server's `files` event removes the row on every open page.
     fetch('/api/files/' + encodeURIComponent(fileName), { method: 'DELETE' })
         .then((res) => {
             if (!res.ok) throw new Error('delete failed');
-            alert("File deleted successfully");
         })
         .catch((err) => alert("Error deleting: " + err.message));
 };
@@ -70,14 +69,9 @@ window.deleteFile = function (fileName) {
 window.loadFiles = function () {
     const fileListContainer = document.getElementById('fileList');
 
-    // Clear the list
-    while (fileListContainer.firstChild) {
-        fileListContainer.removeChild(fileListContainer.firstChild);
-    }
-
     const loadingMessage = document.createElement('li');
     loadingMessage.textContent = "Loading files";
-    fileListContainer.appendChild(loadingMessage);
+    fileListContainer.replaceChildren(loadingMessage);
 
     fetch('/api/files').then((res) => res.json()).then((data) => {
         fileListContainer.removeChild(loadingMessage);
@@ -85,7 +79,6 @@ window.loadFiles = function () {
         // Update usage bar from the same response (no separate counter).
         updateUsage(data.totalBytes, data.maxBytes);
 
-        // No files uploaded
         if (data.files.length === 0) {
             const emptyMessage = document.createElement('li');
             emptyMessage.textContent = "No files uploaded";
@@ -94,22 +87,18 @@ window.loadFiles = function () {
         }
 
         data.files.forEach((file) => {
-            // Create line
             const line = document.createElement('li');
             line.style.display = "flex";
             line.style.justifyContent = "space-between";
             line.style.alignItems = "center";
 
-            // Create filename element
             const nameSpan = document.createElement('span');
             nameSpan.textContent = `${file.name} — ${formatSize(file.size)}`;
 
-            // Button Group
             const buttonGroup = document.createElement('div');
             buttonGroup.style.display = "flex";
             buttonGroup.style.gap = "10px";
 
-            // Create download button
             const downloadButton = document.createElement('button');
             downloadButton.textContent = "Download";
             downloadButton.onclick = () => {
@@ -121,12 +110,10 @@ window.loadFiles = function () {
                 a.click();
             };
 
-            // Create delete button
             const deleteButton = document.createElement('button');
             deleteButton.textContent = "Delete";
             deleteButton.onclick = () => window.deleteFile(file.name);
 
-            // Add row in list
             buttonGroup.appendChild(downloadButton);
             buttonGroup.appendChild(deleteButton);
 
@@ -159,8 +146,9 @@ window.uploadFile = function () {
 
     xhr.onload = () => {
         if (xhr.status === 204) {
-            statusText.innerText = "Upload Complete!";
-            alert("File uploaded successfuly");
+            // Status line only: a blocking alert() would also pause the SSE handler,
+            // so the new file wouldn't appear in the list until it was dismissed.
+            statusText.innerText = "Upload complete";
             fileInput.value = "";
         } else {
             statusText.innerText = "Error: " + (xhr.responseText || xhr.status);
