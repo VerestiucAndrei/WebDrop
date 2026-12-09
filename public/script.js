@@ -1,34 +1,10 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js";
-import { getAuth, signInWithEmailAndPassword, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-auth.js";
-import { getDatabase, ref as dbRef, set, onValue, update, increment } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-database.js";
-import { getStorage, ref as storageRef, uploadBytesResumable, getDownloadURL, listAll, deleteObject, getMetadata } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-storage.js";
+// WebDrop frontend — talks to the self-hosted server over fetch + SSE (no auth; access is the tailnet).
 
-const firebaseConfig = {
-       apiKey: "YOUR_API_KEY",
-       authDomain: "YOUR_PROJECT.firebaseapp.com",
-       databaseURL: "YOUR_DATABASE_URL",
-       projectId: "YOUR_PROJECT_ID",
-       storageBucket: "YOUR_PROJECT.firebasestorage.app"
-   };
-
-let usedStorageBytes = 0;
-const maxStorageBytes = 5 * 1024 * 1024 * 1024; // 5 GB
-
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const database = getDatabase(app);
-const storage = getStorage(app);
-
-onAuthStateChanged(auth, (user) => {
-    if (user) {
-        startAppLogic();
-    } else {
-        document.getElementById('loginScreen').style.display = 'flex';
-    }
-});
+// Unique per-browser id so the server can skip echoing our own text edits back.
+const clientId = crypto.randomUUID();
 
 // Refresh page function
-window.refreshApp = function() {
+window.refreshApp = function () {
     const btn = document.getElementById('refreshButton');
 
     if (btn) {
@@ -41,167 +17,172 @@ window.refreshApp = function() {
     }, 50);
 };
 
-// Manual login
-window.manualLogin = function () {
-    const email = document.getElementById('emailInput').value;
-    const pass = document.getElementById('passInput').value;
+const textArea = document.getElementById('clip');
 
-    signInWithEmailAndPassword(auth, email, pass)
-        .then(() => document.getElementById('loginScreen').style.display = 'none')
-        .catch(err => alert(err.message));
+// ---- Text sync ----
+// Push local edits (debounced so we POST once typing pauses, not per keystroke).
+let saveTimer;
+textArea.addEventListener('input', () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+        fetch('/api/clip', {
+            method: 'POST',
+            headers: { 'X-Client-Id': clientId },
+            body: textArea.value,
+        });
+    }, 200);
+});
+
+// Receive remote edits (and the initial value) via Server-Sent Events.
+// clientId rides in the query string, not a header: EventSource can't set headers,
+// so this is the only way the server can skip echoing our own edits back to us.
+const stream = new EventSource('/api/clip/stream?clientId=' + clientId);
+stream.onmessage = (e) => {
+    const incoming = JSON.parse(e.data);
+    if (textArea.value === incoming) return;
+    const { selectionStart, selectionEnd } = textArea;
+    textArea.value = incoming;
+    // ponytail: naive caret restore — clamps to new length, doesn't re-map offsets
+    // across the edit. Fine for a personal 2-device tool; diff-remap if it annoys.
+    textArea.setSelectionRange(
+        Math.min(selectionStart, incoming.length),
+        Math.min(selectionEnd, incoming.length)
+    );
+};
+// The file list refreshes only from the server: on every upload/delete (from any
+// device, including the iOS Shortcut) and on every (re)connect, which also covers
+// iOS resuming a suspended tab and any events missed while disconnected.
+stream.addEventListener('files', () => loadFiles());
+stream.onopen = () => loadFiles();
+
+// ---- Files ----
+window.deleteFile = function (fileName) {
+    if (!confirm(`Are you sure you want to delete ${fileName}?`)) return;
+
+    fetch('/api/files/' + encodeURIComponent(fileName), { method: 'DELETE' })
+        .then((res) => {
+            if (!res.ok) throw new Error('delete failed');
+            alert("File deleted successfully");
+        })
+        .catch((err) => alert("Error deleting: " + err.message));
 };
 
-function startAppLogic() {
-    const textArea = document.getElementById('clip');
-    const textLocation = dbRef(database, 'clipboard/text');
+window.loadFiles = function () {
+    const fileListContainer = document.getElementById('fileList');
 
-    textArea.addEventListener('input', (e) => set(textLocation, e.target.value));
-
-    onValue(textLocation, (snapshot) => {
-        const cloudText = snapshot.val() || "";
-        if (textArea.value !== cloudText) textArea.value = cloudText;
-    });
-
-    window.deleteFile = function (fileName) {
-        if (!confirm(`Are you sure you want to delete ${fileName}?`)) return;
-
-        const fileRef = storageRef(storage, 'uploads/' + fileName);
-
-        // Get file size
-        getMetadata(fileRef).then((metadata) => {
-            const fileSize = metadata.size;
-
-            // Delete file
-            deleteObject(fileRef).then(() => {
-                update(dbRef(database, 'stats'), {
-                    totalBytes: increment(-fileSize)
-                });
-
-                loadFiles();
-                alert("File deleted successfully");
-            }).catch(err => alert("Error deleting: " + err.message));
-
-        }).catch(err => alert("Error" + err.message));
+    // Clear the list
+    while (fileListContainer.firstChild) {
+        fileListContainer.removeChild(fileListContainer.firstChild);
     }
 
-    window.loadFiles = function () {
-        const listFolderRef = storageRef(storage, 'uploads/');
-        const fileListContainer = document.getElementById('fileList');
+    const loadingMessage = document.createElement('li');
+    loadingMessage.textContent = "Loading files";
+    fileListContainer.appendChild(loadingMessage);
 
-        // Clear the list
-        while (fileListContainer.firstChild) {
-            fileListContainer.removeChild(fileListContainer.firstChild);
+    fetch('/api/files').then((res) => res.json()).then((data) => {
+        fileListContainer.removeChild(loadingMessage);
+
+        // Update usage bar from the same response (no separate counter).
+        updateUsage(data.totalBytes, data.maxBytes);
+
+        // No files uploaded
+        if (data.files.length === 0) {
+            const emptyMessage = document.createElement('li');
+            emptyMessage.textContent = "No files uploaded";
+            fileListContainer.appendChild(emptyMessage);
+            return;
         }
 
-        const loadingMessage = document.createElement('li');
-        loadingMessage.textContent = "Loading files";
-        fileListContainer.appendChild(loadingMessage);
+        data.files.forEach((file) => {
+            // Create line
+            const line = document.createElement('li');
+            line.style.display = "flex";
+            line.style.justifyContent = "space-between";
+            line.style.alignItems = "center";
 
-        listAll(listFolderRef).then((result) => {
-            fileListContainer.removeChild(loadingMessage);
+            // Create filename element
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = `${file.name} — ${formatSize(file.size)}`;
 
-            // No files uploaded
-            if (result.items.length == 0) {
-                const emptyMessage = document.createElement('li');
-                emptyMessage.textContent = "No files uploaded";
-                fileListContainer.appendChild(emptyMessage);
-                return;
-            }
+            // Button Group
+            const buttonGroup = document.createElement('div');
+            buttonGroup.style.display = "flex";
+            buttonGroup.style.gap = "10px";
 
-            result.items.forEach((itemRef) => {
-                // Create line
-                const line = document.createElement('li');
-                line.style.display = "flex";
-                line.style.justifyContent = "space-between";
-                line.style.alignItems = "center";
+            // Create download button
+            const downloadButton = document.createElement('button');
+            downloadButton.textContent = "Download";
+            downloadButton.onclick = () => {
+                // Anchor + download attr instead of window.open('_blank') so no blank
+                // tab flashes; server sends Content-Disposition: attachment.
+                const a = document.createElement('a');
+                a.href = '/api/files/' + encodeURIComponent(file.name);
+                a.download = file.name;
+                a.click();
+            };
 
-                // Create filename element
-                const nameSpan = document.createElement('span');
-                nameSpan.textContent = itemRef.name;
+            // Create delete button
+            const deleteButton = document.createElement('button');
+            deleteButton.textContent = "Delete";
+            deleteButton.onclick = () => window.deleteFile(file.name);
 
-                // Button Group
-                const buttonGroup = document.createElement('div');
-                buttonGroup.style.display = "flex";
-                buttonGroup.style.gap = "10px";
+            // Add row in list
+            buttonGroup.appendChild(downloadButton);
+            buttonGroup.appendChild(deleteButton);
 
-                // Create download button
-                const downloadButton = document.createElement('button');
-                downloadButton.textContent = "Download";
-
-                downloadButton.onclick = () => {
-                    downloadButton.textContent = "Downloading...";
-
-                    getDownloadURL(itemRef).then((url) => {
-                        window.open(url, '_blank');
-                    }).catch((err) => {
-                        alert("Error fetching link " + err.message);
-                    });
-
-                    downloadButton.textContent = "Download";
-                };
-
-                // Create delete button
-                const deleteButton = document.createElement('button');
-                deleteButton.textContent = "Delete";
-
-                deleteButton.onclick = () => window.deleteFile(itemRef.name);
-
-                // Add row in list
-                buttonGroup.appendChild(downloadButton);
-                buttonGroup.appendChild(deleteButton);
-
-                line.appendChild(nameSpan);
-                line.appendChild(buttonGroup);
-                fileListContainer.appendChild(line);
-            })
+            line.appendChild(nameSpan);
+            line.appendChild(buttonGroup);
+            fileListContainer.appendChild(line);
         });
-    };
-
-    window.uploadFile = function () {
-        const fileInput = document.getElementById('filePicker');
-        const statusText = document.getElementById('status');
-        const file = fileInput.files[0];
-
-        if (!file) return alert("Pick a file first!");
-
-        // Check if file exceeds remaining storage capacity
-        if (file && file.size + usedStorageBytes > maxStorageBytes)
-            return alert("Upload blocked: Not enough free space");
-
-        const vaultLocation = storageRef(storage, 'uploads/' + file.name);
-        const uploadTask = uploadBytesResumable(vaultLocation, file);
-
-        uploadTask.on('state_changed',
-            (snapshot) => {
-                const progress = (snapshot.bytesTransferred / snapshot.totalBytes) * 100;
-                statusText.innerText = `Uploading: ${Math.round(progress)}%`;
-            },
-            (error) => statusText.innerText = "Error: " + error.message,
-            () => {
-                getDownloadURL(uploadTask.snapshot.ref).then((downloadURL) => {
-                    statusText.innerText = "Upload Complete!";
-
-                    // Update the "Total Usage" in the database
-                    update(dbRef(database, 'stats'), {
-                        totalBytes: increment(file.size)
-                    });
-                    loadFiles();
-
-                    alert("File uploaded successfuly");
-                    fileInput.value = "";
-                });
-            }
-        )
-    };
-
-    // Update storage statistics and trigger file list changes
-    onValue(dbRef(database, 'stats/totalBytes'), (snapshot) => {
-        usedStorageBytes = snapshot.val() || 0;
-        const gb = (usedStorageBytes / (1024 * 1024 * 1024)).toFixed(4);
-
-        document.getElementById('usageStat').innerText = gb + " GB";
-        document.getElementById('usageBar').style.width = (usedStorageBytes / maxStorageBytes * 100) + "%";
-
-        loadFiles();
+    }).catch((err) => {
+        loadingMessage.textContent = "Error loading files: " + err.message;
     });
+};
+
+window.uploadFile = function () {
+    const fileInput = document.getElementById('filePicker');
+    const statusText = document.getElementById('status');
+    const file = fileInput.files[0];
+
+    if (!file) return alert("Pick a file first!");
+
+    // XMLHttpRequest (not fetch) so we get upload progress for the status text.
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', '/api/files/' + encodeURIComponent(file.name));
+
+    xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+            const progress = (e.loaded / e.total) * 100;
+            statusText.innerText = `Uploading: ${Math.round(progress)}%`;
+        }
+    };
+
+    xhr.onload = () => {
+        if (xhr.status === 204) {
+            statusText.innerText = "Upload Complete!";
+            alert("File uploaded successfuly");
+            fileInput.value = "";
+        } else {
+            statusText.innerText = "Error: " + (xhr.responseText || xhr.status);
+            if (xhr.status === 413) alert("Upload blocked: Not enough free space");
+        }
+    };
+
+    xhr.onerror = () => statusText.innerText = "Error: upload failed";
+    xhr.send(file);
+};
+
+// Human-readable byte count for the file list.
+function formatSize(bytes) {
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let n = bytes, i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+// Update the "Total Usage" bar.
+function updateUsage(totalBytes, maxBytes) {
+    const gb = (totalBytes / (1024 * 1024 * 1024)).toFixed(4);
+    document.getElementById('usageStat').innerText = gb + " GB";
+    document.getElementById('usageBar').style.width = (totalBytes / maxBytes * 100) + "%";
 }
