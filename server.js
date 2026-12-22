@@ -484,6 +484,17 @@ function selftest() {
 
             check((await fetch(`${base}/`)).status === 200, 'index page served');
 
+            // the page's link finder is pure, so run the real one straight from its source
+            const script = fs.readFileSync(path.join(PUBLIC, 'script.js'), 'utf8');
+            const findLinks = new Function(`return ${script.match(/^function findLinks[\s\S]*?^}/m)[0]}`)();
+            assert.deepStrictEqual(
+                findLinks('See https://a.example/x?q=1. (https://b.example/Foo_(bar)), then HTTP://C.example!\n'
+                    + '“https://d.example” <https://e.example> https://a.example/x?q=1\n'
+                    + 'javascript:alert(1) data:text/html,x ftp://f.example https://.'),
+                ['https://a.example/x?q=1', 'https://b.example/Foo_(bar)', 'HTTP://C.example', 'https://d.example', 'https://e.example'],
+            );
+            check(true, 'links in the text are found, http(s) only, without the punctuation around them');
+
             // a broken percent-escape must be a 400, not an exception that kills the process
             check((await fetch(`${base}/%E0%A4%A`)).status === 400, 'malformed URL rejected');
             check((await fetch(`${base}/api/clip`)).ok, 'server still up after malformed URL');

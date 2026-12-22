@@ -2,7 +2,7 @@
 
 [![Self-test](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml/badge.svg)](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml)
 
-A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload, download and delete files from any of them, using whatever disk space the host has.
+A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload, download and delete files from any of them, using whatever disk space the host has. A Copy button takes the whole text, and any `http(s)` links in it are listed under the box, ready to tap.
 
 It is one static page served by a small Node.js server with **zero dependencies**, reached privately over a [Tailscale](https://tailscale.com/) tailnet.
 
@@ -70,7 +70,8 @@ This starts the server on a random port with a throwaway data folder and checks,
 * upload, list, download and delete, including a file name with diacritics and an emoji;
 * that uploading a taken name, even several at once, keeps every file;
 * that an upload bigger than the free disk space is refused before any of it is read;
-* that path-traversal file names and malformed URLs are rejected without crashing the server.
+* that path-traversal file names and malformed URLs are rejected without crashing the server;
+* that links in the text are picked out without the punctuation around them.
 
 It never touches the real `data/` folder, so it's safe to run anywhere. CI runs it on every push and pull request.
 

@@ -28,6 +28,21 @@
             box-sizing: border-box;
         }
 
+        #linkList {
+            list-style: none;
+            margin: 10px 0 0;
+            padding: 5px 15px;
+            background: #1e1e1e;
+            border-radius: 8px;
+            overflow-wrap: break-word; /* long URLs must not widen a phone screen */
+        }
+
+        /* The whole line is the tap target. */
+        #linkList a {
+            display: block;
+            padding: 8px 0;
+        }
+
         .file-section {
             margin-top: 20px;
             border-top: 1px solid #333;
@@ -105,7 +120,11 @@
         </div>
     </div>
 
-    <textarea id="clip" placeholder="Paste text here..."></textarea>
+    <!-- autocomplete="off": on back or reload a browser would refill the box without firing
+         any event, leaving the links below out of step. The server supplies the text anyway. -->
+    <textarea id="clip" placeholder="Paste text here..." autocomplete="off"></textarea>
+    <button onclick="copyText()" id="copyButton">Copy</button>
+    <ul id="linkList" aria-label="Links in the text" hidden></ul>
 
     <div class="file-section">
         <h3>File Vault</h3>
@@ -120,7 +139,7 @@
         <ul id="fileList" style="list-style-type: none; padding: 0;"></ul>
     </div>
 
-    <script type="module" src="script.js?v10"></script>
+    <script type="module" src="script.js?v11"></script>
 </body>
 
 </html>

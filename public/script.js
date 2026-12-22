@@ -74,6 +74,65 @@ textArea.addEventListener('input', () => {
     scheduleSave(200);
 });
 
+// ---- Copy and links ----
+const copyButton = document.getElementById('copyButton');
+const linkList = document.getElementById('linkList');
+let copyLabelTimer;
+let shownLinks = '';
+
+// writeText has to be called straight from the tap: iOS Safari refuses it after an await.
+window.copyText = async function () {
+    let label = 'Copied';
+    try {
+        await navigator.clipboard.writeText(textArea.value);
+    } catch {
+        label = 'Copy failed'; // e.g. plain http, where navigator.clipboard doesn't exist
+    }
+    copyButton.textContent = label;
+    clearTimeout(copyLabelTimer);
+    copyLabelTimer = setTimeout(() => copyButton.textContent = 'Copy', 1500);
+};
+
+// http(s) only, so a `javascript:` or `data:` URL in the text never becomes a link.
+// The self-test runs this function from the file's source, so it must stay self-contained.
+function findLinks(text) {
+    const links = new Set();
+    for (let url of text.match(/https?:\/\/[^\s<>"`]+/gi) ?? []) {
+        // Trim the sentence's punctuation off the end. A closing bracket stays if the URL
+        // itself opened it, as in .../Foo_(bar).
+        for (;;) {
+            const last = url.slice(-1);
+            const opener = { ')': '(', ']': '[', '}': '{' }[last];
+            const unopened = opener && url.split(last).length > url.split(opener).length;
+            // The curly quotes are what iOS types for straight ones.
+            if (!unopened && !/[.,;:!?'’”»…]/.test(last)) break;
+            url = url.slice(0, -1);
+        }
+        if (/\/\/./.test(url)) links.add(url);
+    }
+    return [...links];
+}
+
+function showLinks() {
+    const links = findLinks(textArea.value);
+    // Rebuilding an unchanged list would drop a tap that is halfway through, e.g. while
+    // another device is still typing.
+    if (links.join('\n') === shownLinks) return;
+    shownLinks = links.join('\n');
+    linkList.hidden = links.length === 0;
+    linkList.replaceChildren();
+    for (const url of links) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.textContent = url;
+        a.target = '_blank';
+        a.rel = 'noreferrer'; // don't tell the linked site this server's address
+        linkList.appendChild(document.createElement('li')).appendChild(a);
+    }
+}
+
+textArea.addEventListener('input', showLinks);
+
 const connectionStatus = document.getElementById('connectionStatus');
 let stream;
 let reconnectTimer;
@@ -124,6 +183,7 @@ function connect() {
             Math.min(selectionStart, incoming.length),
             Math.min(selectionEnd, incoming.length)
         );
+        showLinks(); // assigning .value fires no input event
     };
     // The file list refreshes only from the server: on every upload/delete (from any
     // device, including the iOS Shortcut) and on every (re)connect, which also covers
