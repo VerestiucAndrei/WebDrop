@@ -142,16 +142,14 @@ window.loadFiles = function () {
 
         data.files.forEach((file) => {
             const line = document.createElement('li');
-            line.style.display = "flex";
-            line.style.justifyContent = "space-between";
-            line.style.alignItems = "center";
+            line.className = 'file-row';
 
             const nameSpan = document.createElement('span');
+            nameSpan.className = 'file-name';
             nameSpan.textContent = `${file.name} — ${formatSize(file.size)}`;
 
             const buttonGroup = document.createElement('div');
-            buttonGroup.style.display = "flex";
-            buttonGroup.style.gap = "10px";
+            buttonGroup.className = 'file-actions';
 
             const downloadButton = document.createElement('button');
             downloadButton.textContent = "Download";
