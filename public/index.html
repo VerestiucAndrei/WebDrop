@@ -63,15 +63,36 @@
             text-decoration: none;
             font-weight: bold;
         }
+
+        #connectionStatus {
+            font-size: 13px;
+            color: #888;
+            white-space: nowrap;
+        }
+
+        #connectionStatus.disconnected {
+            color: #f5a623;
+            background: rgba(245, 166, 35, 0.14);
+            border: 1px solid rgba(245, 166, 35, 0.35);
+            padding: 3px 8px;
+            border-radius: 999px;
+        }
+
+        #connectionStatus[hidden] {
+            display: none;
+        }
     </style>
 </head>
 
 <body>
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-        <h1 style="margin: 0;">WebDrop</h1>
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 20px;">
+        <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0;">
+            <h1 style="margin: 0;">WebDrop</h1>
+            <span id="connectionStatus" role="status" aria-live="polite">Connecting…</span>
+        </div>
 
         <button onclick="refreshApp()" id="refreshButton"
-            style="background: #333; color: white; border: 1px solid #555; padding: 8px 12px; border-radius: 5px; cursor: pointer; display: flex; align-items: center; gap: 5px;">
+            style="background: #333; color: white; border: 1px solid #555; padding: 8px 12px; border-radius: 5px; cursor: pointer; display: flex; align-items: center; gap: 5px; flex-shrink: 0;">
             <span id="refreshIcon" style="font-size: 16px;">↻</span>
         </button>
     </div>
@@ -99,7 +120,7 @@
         <ul id="fileList" style="list-style-type: none; padding: 0;"></ul>
     </div>
 
-    <script type="module" src="script.js?v9"></script>
+    <script type="module" src="script.js?v10"></script>
 </body>
 
 </html>
