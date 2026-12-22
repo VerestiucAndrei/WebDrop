@@ -31,7 +31,7 @@ function scheduleSave(delay) {
     saveTimer = setTimeout(save, delay);
 }
 
-// One POST at a time, so an older text can't overtake a newer one.
+// One POST at a time: parallel ones could arrive in the wrong order.
 async function save() {
     if (saving || version === savedVersion) return;
     saving = true;
@@ -42,8 +42,10 @@ async function save() {
             method: 'POST',
             headers: { 'X-Client-Id': clientId },
             body: textArea.value,
-            // A stalled mobile connection would otherwise block every later save.
-            signal: AbortSignal.timeout(30000),
+            // A stalled mobile connection would otherwise block every later save. The extra
+            // time per character lets a big paste finish on a slow link. `?.` because
+            // Safari < 16 has no timeout(), and throwing here would mean never sending.
+            signal: AbortSignal.timeout?.(30000 + Math.ceil(textArea.value.length / 10)),
         });
         ok = res.ok;
     } catch {
