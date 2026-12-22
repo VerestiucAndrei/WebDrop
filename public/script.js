@@ -321,26 +321,25 @@ function putFile(file, onProgress) {
         // XMLHttpRequest (not fetch) so we get upload progress for the status text.
         const xhr = new XMLHttpRequest();
         xhr.open('PUT', '/api/files/' + encodeURIComponent(file.name));
-        // A dead mobile connection may never end by itself, and the whole queue waits behind
-        // it. Give up after a silence, not with `xhr.timeout`, which would cap large uploads.
-        // Generous, as the last buffered bytes still travel after progress reaches 100%.
-        let stallTimer;
-        const awaitProgress = () => {
-            clearTimeout(stallTimer);
-            stallTimer = setTimeout(() => xhr.abort(), 120000);
-        };
+        let quietTicks = 0;
         xhr.upload.onprogress = (e) => {
-            awaitProgress();
+            quietTicks = 0;
             if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100));
         };
         // loadend also covers an abort, a dropped connection and an unreadable file (status 0).
         xhr.onloadend = () => {
-            clearTimeout(stallTimer);
+            clearInterval(stallTimer);
             if (xhr.status === 204) resolve();
             else reject(new Error(xhr.responseText || xhr.status || 'upload failed'));
         };
         xhr.send(file);
-        awaitProgress();
+        // A dead mobile connection may never end by itself, and the whole queue waits behind
+        // it, so give up after two minutes of silence (`xhr.timeout` would cap large uploads
+        // instead). Counted in ticks: a single long timer would be overdue the moment a
+        // suspended browser resumes, and kill an upload that was about to carry on.
+        const stallTimer = setInterval(() => {
+            if (++quietTicks === 12) xhr.abort();
+        }, 10000);
     });
 }
 
