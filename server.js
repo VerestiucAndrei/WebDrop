@@ -285,6 +285,10 @@ const server = http.createServer((req, res) => {
         res.end();
     });
 });
+// Node's default 5-minute requestTimeout covers the whole body and would cut off
+// slow or large uploads. Set as a property (not a createServer option) so the
+// separate 60-second headersTimeout stays intact for stalled headers.
+server.requestTimeout = 0;
 
 if (SELFTEST) {
     selftest();
@@ -394,6 +398,13 @@ function selftest() {
             });
             check(tooBig === 413, 'upload larger than free disk space rejected');
             check(after.maxBytes >= after.totalBytes, 'maxBytes reports used + spare space');
+
+            // whole-request timeout must be disabled so large/slow uploads aren't cut off at 5 minutes,
+            // while headersTimeout stays active for connections that stall before sending headers
+            check(
+                server.requestTimeout === 0 && server.headersTimeout > 0,
+                'request timeout is disabled for large uploads while headers timeout stays active',
+            );
 
             // path traversal rejected
             check((await fetch(`${base}/api/files/..%2f..%2fserver.js`)).status === 400, 'traversal name rejected');
