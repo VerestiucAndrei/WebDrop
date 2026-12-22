@@ -42,6 +42,7 @@ function endSnapshotWait() {
 async function save() {
     if (saving || version === savedVersion) return;
     saving = true;
+    clearTimeout(saveTimer); // this send covers whatever that timer was for
     const sentVersion = version;
     let ok = false;
     try {
