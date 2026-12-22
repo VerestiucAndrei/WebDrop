@@ -80,6 +80,9 @@ function readBody(req) {
         req.on('data', (c) => chunks.push(c));
         req.on('end', () => resolve(Buffer.concat(chunks)));
         req.on('error', reject);
+        req.on('close', () => {
+            if (!req.complete) reject(new Error('aborted'));
+        });
     });
 }
 
@@ -88,8 +91,7 @@ function serveStatic(req, res) {
     try {
         urlPath = decodeURIComponent(req.url.split('?')[0]);
     } catch {
-        // Thrown inside the async request handler this would be an unhandled
-        // rejection, which terminates the process.
+        // Turn malformed percent-escapes into 400 rather than letting them fall through as 500.
         res.writeHead(400).end('Bad URL');
         return;
     }
@@ -111,7 +113,7 @@ function serveStatic(req, res) {
     });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handle(req, res) {
     const url = req.url.split('?')[0];
 
     // ---- Clipboard text ----
@@ -160,10 +162,13 @@ const server = http.createServer(async (req, res) => {
 
     // ---- Files ----
     if (url === '/api/files' && req.method === 'GET') {
-        const files = fs.readdirSync(UPLOADS).map((name) => ({
-            name,
-            size: fs.statSync(path.join(UPLOADS, name)).size,
-        }));
+        // A file can be deleted between readdir and stat (every delete tells open pages to
+        // re-fetch the list), so skip entries that vanished rather than throwing ENOENT.
+        const files = [];
+        for (const name of fs.readdirSync(UPLOADS)) {
+            const stat = fs.statSync(path.join(UPLOADS, name), { throwIfNoEntry: false });
+            if (stat) files.push({ name, size: stat.size });
+        }
         const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
         sendJson(res, 200, { files, totalBytes, maxBytes: totalBytes + spareBytes() });
         return;
@@ -247,6 +252,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     res.writeHead(404).end('Not found');
+}
+
+// Catch rejections from the async handler so a failed request (e.g. a cut-off
+// POST body) can never become an unhandled rejection and take down the process.
+const server = http.createServer((req, res) => {
+    handle(req, res).catch(() => {
+        if (res.destroyed || res.writableEnded) return;
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+    });
 });
 
 if (SELFTEST) {
@@ -261,6 +276,7 @@ if (SELFTEST) {
 // ---- Self-check: boots on an ephemeral port and exercises the API end-to-end. ----
 function selftest() {
     const assert = require('assert');
+    const net = require('net');
     server.listen(0, '127.0.0.1', async () => {
         const base = `http://127.0.0.1:${server.address().port}`;
         // Close the server and let sockets settle before exiting; otherwise libuv
@@ -328,6 +344,51 @@ function selftest() {
             // a broken percent-escape must be a 400, not an exception that kills the process
             check((await fetch(`${base}/%E0%A4%A`)).status === 400, 'malformed URL rejected');
             check((await fetch(`${base}/api/clip`)).ok, 'server still up after malformed URL');
+
+            // a truncated text POST must not crash the server or overwrite the saved text
+            await new Promise((resolve) => {
+                const sock = net.connect(server.address().port, '127.0.0.1', () => {
+                    sock.end(
+                        'POST /api/clip HTTP/1.1\r\n' +
+                        'Host: 127.0.0.1\r\n' +
+                        'X-Client-Id: selftest\r\n' +
+                        'Content-Length: 1000\r\n' +
+                        '\r\n' +
+                        'partial'
+                    );
+                });
+                sock.resume();
+                sock.setTimeout(2000, () => sock.destroy());
+                sock.on('error', () => {});
+                sock.on('close', resolve);
+            });
+            check((await clip()) === 'hello world', 'server still up and clip intact after truncated POST');
+
+            // a file deleted between readdir and stat must be skipped (200), not 500 or crash
+            await fetch(`${base}/api/files/vanish.txt`, { method: 'PUT', body: 'bye' });
+            const origReaddirSync = fs.readdirSync;
+            let vanished = false;
+            fs.readdirSync = (...args) => {
+                const entries = origReaddirSync(...args);
+                if (!vanished && args[0] === UPLOADS && entries.includes('vanish.txt')) {
+                    vanished = true;
+                    fs.unlinkSync(path.join(UPLOADS, 'vanish.txt'));
+                }
+                return entries;
+            };
+            let raceRes;
+            try {
+                raceRes = await fetch(`${base}/api/files`);
+            } finally {
+                fs.readdirSync = origReaddirSync;
+            }
+            const raceList = raceRes.ok ? await raceRes.json() : null;
+            check(
+                vanished && raceRes.status === 200
+                    && !raceList.files.some((f) => f.name === 'vanish.txt')
+                    && raceList.totalBytes === raceList.files.reduce((s, f) => s + f.size, 0),
+                'listing files while one is deleted returns 200 without it',
+            );
 
             console.log('\nAll self-tests passed.');
             finish(0);
