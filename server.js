@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
+const stream = require('stream');
 
 const PORT = 8080;
 const HOST = '127.0.0.1'; // localhost only; exposed to the tailnet via `tailscale serve`
@@ -118,12 +119,13 @@ function serveStatic(req, res) {
         return;
     }
     fs.stat(filePath, (err, stat) => {
+        if (res.destroyed) return;
         if (err || !stat.isFile()) {
             res.writeHead(404).end('Not found');
             return;
         }
         res.writeHead(200, { 'Content-Type': CONTENT_TYPES[path.extname(filePath)] || 'application/octet-stream' });
-        fs.createReadStream(filePath).pipe(res);
+        stream.pipeline(fs.createReadStream(filePath), res, () => {});
     });
 }
 
@@ -236,6 +238,7 @@ async function handle(req, res) {
 
         if (req.method === 'GET') {
             fs.stat(filePath, (err, stat) => {
+                if (res.destroyed) return;
                 if (err || !stat.isFile()) {
                     res.writeHead(404).end('Not found');
                     return;
@@ -249,7 +252,9 @@ async function handle(req, res) {
                     'Content-Disposition': `attachment; filename*=UTF-8''${encoded}`,
                     'Content-Length': stat.size,
                 });
-                fs.createReadStream(filePath).pipe(res);
+                // pipeline destroys the read stream on client disconnect (closing the fd)
+                // and handles read errors instead of letting them crash the process.
+                stream.pipeline(fs.createReadStream(filePath), res, () => {});
             });
             return;
         }
@@ -290,10 +295,31 @@ const server = http.createServer((req, res) => {
 // separate 60-second headersTimeout stays intact for stalled headers.
 server.requestTimeout = 0;
 
+// Remove temp files left behind when the server was stopped mid-upload.
+// Called after a successful bind, so no other instance holds the port and
+// no upload can be in flight.
+function cleanupOrphanedUploads() {
+    for (const entry of fs.readdirSync(DATA, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.startsWith('.upload-') || !entry.name.endsWith('.tmp')) continue;
+        try {
+            fs.unlinkSync(path.join(DATA, entry.name));
+        } catch (err) {
+            if (err.code !== 'ENOENT') console.error(`Failed to remove leftover temp ${entry.name}:`, err.message);
+        }
+    }
+}
+
+function startServer(port, onListen) {
+    server.listen(port, HOST, () => {
+        cleanupOrphanedUploads();
+        onListen();
+    });
+}
+
 if (SELFTEST) {
     selftest();
 } else {
-    server.listen(PORT, HOST, () => {
+    startServer(PORT, () => {
         console.log(`WebDrop running at http://${HOST}:${PORT}`);
         console.log(`Expose to your tailnet with:  tailscale serve --bg ${PORT}`);
     });
@@ -303,7 +329,38 @@ if (SELFTEST) {
 function selftest() {
     const assert = require('assert');
     const net = require('net');
-    server.listen(0, '127.0.0.1', async () => {
+    // Seed leftovers before startup so the startup path itself is exercised:
+    // .upload-*.tmp in DATA must be removed, while other files in DATA and UPLOADS stay.
+    const orphanTmp1 = path.join(DATA, `.upload-${crypto.randomUUID()}.tmp`);
+    const orphanTmp2 = path.join(DATA, `.upload-${crypto.randomUUID()}.tmp`);
+    const otherTmp = path.join(DATA, 'keep.tmp');
+    const noTmpExt = path.join(DATA, '.upload-keep');
+    const uploadedTmp = path.join(UPLOADS, '.upload-userfile.tmp');
+    fs.writeFileSync(orphanTmp1, 'partial upload 1');
+    fs.writeFileSync(orphanTmp2, 'partial upload 2');
+    fs.writeFileSync(otherTmp, 'not an upload temp');
+    fs.writeFileSync(noTmpExt, 'not a temp file');
+    fs.writeFileSync(uploadedTmp, 'user file');
+
+    // Verify a failed bind (e.g. a second instance while one is already running) leaves
+    // in-flight upload temps alone before booting the test server for real.
+    const probeBusyBind = new Promise((resolve) => {
+        const blocker = net.createServer();
+        blocker.listen(0, HOST, () => {
+            const onErr = (err) => {
+                server.removeAllListeners('listening');
+                const kept = err.code === 'EADDRINUSE' && fs.existsSync(orphanTmp1) && fs.existsSync(orphanTmp2);
+                blocker.close(() => resolve(kept));
+            };
+            server.once('error', onErr);
+            startServer(blocker.address().port, () => {
+                server.off('error', onErr);
+                server.close(() => blocker.close(() => resolve(false)));
+            });
+        });
+    });
+
+    probeBusyBind.then((keptOnBusyBind) => startServer(0, async () => {
         const base = `http://127.0.0.1:${server.address().port}`;
         // Close the server and let sockets settle before exiting; otherwise libuv
         // asserts on a handle mid-close (Windows + fetch keep-alive sockets).
@@ -320,6 +377,22 @@ function selftest() {
         };
         const clip = async () => (await fetch(`${base}/api/clip`)).text();
         try {
+            // a failed bind must not delete another running instance's in-flight upload temps
+            check(keptOnBusyBind, 'failed bind leaves in-flight .upload-*.tmp untouched');
+
+            // startup must clean up leftover upload temps in DATA without touching other files
+            check(
+                !fs.existsSync(orphanTmp1)
+                    && !fs.existsSync(orphanTmp2)
+                    && fs.existsSync(otherTmp)
+                    && fs.existsSync(noTmpExt)
+                    && fs.existsSync(uploadedTmp),
+                'leftover .upload-*.tmp is removed on startup without touching other files',
+            );
+            fs.unlinkSync(otherTmp);
+            fs.unlinkSync(noTmpExt);
+            fs.unlinkSync(uploadedTmp);
+
             // clip round-trip
             await fetch(`${base}/api/clip`, { method: 'POST', headers: { 'X-Client-Id': 'selftest' }, body: 'hello world' });
             check((await clip()) === 'hello world', 'clip POST/GET round-trips');
@@ -460,11 +533,92 @@ function selftest() {
                 'listing files while one is deleted returns 200 without it',
             );
 
+            // cancelling a download or static file mid-transfer must close the file stream
+            const cancelClosesStream = (urlPath, targetPath) => new Promise((resolve, reject) => {
+                const origCreateReadStream = fs.createReadStream;
+                let streamOpened = null;
+                let settled = false;
+                let aborted = false;
+                let req = null;
+                const restore = () => { fs.createReadStream = origCreateReadStream; };
+                const finishCase = (result, err) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    restore();
+                    if (req && !req.destroyed) req.destroy();
+                    if (streamOpened && !streamOpened.destroyed) streamOpened.destroy();
+                    if (err) reject(err); else resolve(result);
+                };
+                const timer = setTimeout(() => finishCase(false), 5000);
+
+                fs.createReadStream = (p, opts) => {
+                    if (p !== targetPath) return origCreateReadStream(p, opts);
+                    restore();
+                    // Small chunk size + stalling after the first chunk keeps the file open
+                    // mid-transfer when the client disconnects, without needing a huge file.
+                    const rs = origCreateReadStream(p, { ...opts, highWaterMark: 16 });
+                    streamOpened = rs;
+                    const origRead = rs._read;
+                    let reads = 0;
+                    rs._read = function (n) {
+                        if (reads++ > 0) return;
+                        return origRead.call(this, n);
+                    };
+                    return rs;
+                };
+
+                req = http.get(`${base}${urlPath}`, { agent: false }, (res) => {
+                    if (res.statusCode !== 200) { finishCase(false); return; }
+                    res.once('data', () => {
+                        if (!streamOpened || streamOpened.closed || streamOpened.fd === null) {
+                            finishCase(false);
+                            return;
+                        }
+                        streamOpened.once('close', () => finishCase(streamOpened.closed && streamOpened.fd === null));
+                        aborted = true;
+                        req.destroy();
+                    });
+                    res.once('end', () => { if (!aborted) finishCase(false); });
+                });
+                req.on('error', (err) => {
+                    if (!aborted) finishCase(false, err);
+                });
+            });
+
+            await put('cancel.bin', Buffer.alloc(128, 'a'));
+            check(
+                await cancelClosesStream('/api/files/cancel.bin', path.join(UPLOADS, 'cancel.bin')),
+                'cancelling a download closes the file',
+            );
+            check(
+                await cancelClosesStream('/index.html', path.join(PUBLIC, 'index.html')),
+                'cancelling a static file request closes the file',
+            );
+
+            // a file vanishing between stat and createReadStream must not crash the server
+            await put('vanish-download.bin', 'content');
+            const origCreateReadStream = fs.createReadStream;
+            let unlinkedBeforeRead = false;
+            fs.createReadStream = (p, opts) => {
+                if (!unlinkedBeforeRead && p === path.join(UPLOADS, 'vanish-download.bin')) {
+                    unlinkedBeforeRead = true;
+                    fs.unlinkSync(p);
+                }
+                return origCreateReadStream(p, opts);
+            };
+            try {
+                await fetch(`${base}/api/files/vanish-download.bin`).then((r) => r.arrayBuffer()).catch(() => {});
+            } finally {
+                fs.createReadStream = origCreateReadStream;
+            }
+            check(unlinkedBeforeRead && (await fetch(`${base}/api/clip`)).ok, 'server survives a file read error during download');
+
             console.log('\nAll self-tests passed.');
             finish(0);
         } catch (err) {
             console.error('Self-test error:', err);
             finish(1);
         }
-    });
+    }));
 }
