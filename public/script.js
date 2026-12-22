@@ -298,39 +298,97 @@ window.loadFiles = function () {
     });
 };
 
-window.uploadFile = function () {
-    const fileInput = document.getElementById('filePicker');
-    const statusText = document.getElementById('status');
-    const file = fileInput.files[0];
+// ---- Uploads ----
+const statusText = document.getElementById('status');
+const filePicker = document.getElementById('filePicker');
+const uploadQueue = []; // the files of the current run, kept until its last one is done
+let uploading = false;
 
-    if (!file) return alert("Pick a file first!");
+// What the disk can still take, by the server's own figures. If they can't be fetched,
+// send anyway: the server refuses what doesn't fit.
+async function freeBytes() {
+    try {
+        const res = await fetch('/api/files', { signal: AbortSignal.timeout?.(10000) });
+        const { totalBytes, maxBytes } = await res.json();
+        return maxBytes - totalBytes;
+    } catch {
+        return Infinity;
+    }
+}
 
-    // XMLHttpRequest (not fetch) so we get upload progress for the status text.
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', '/api/files/' + encodeURIComponent(file.name));
+function putFile(file, onProgress) {
+    return new Promise((resolve, reject) => {
+        // XMLHttpRequest (not fetch) so we get upload progress for the status text.
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', '/api/files/' + encodeURIComponent(file.name));
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100));
+        };
+        // loadend also covers a dropped connection or an unreadable file (status 0).
+        xhr.onloadend = () => {
+            if (xhr.status === 204) resolve();
+            else reject(new Error(xhr.responseText || xhr.status || 'upload failed'));
+        };
+        xhr.send(file);
+    });
+}
 
-    xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) {
-            const progress = (e.loaded / e.total) * 100;
-            statusText.innerText = `Uploading: ${Math.round(progress)}%`;
+// Sends files one at a time. A call made during a run only lengthens its queue.
+async function uploadFiles(files) {
+    uploadQueue.push(...files); // copied now: the picker and the paste/drop data empty later
+    if (uploading || !uploadQueue.length) return;
+    uploading = true;
+    const failed = [];
+    // The length is read again on every pass, so files added meanwhile are sent and counted.
+    for (let i = 0; i < uploadQueue.length; i++) {
+        const file = uploadQueue[i];
+        const showProgress = (percent) => {
+            statusText.textContent = `${i + 1} of ${uploadQueue.length}: ${file.name}, ${percent}%`;
+        };
+        showProgress(0);
+        try {
+            if (file.size > await freeBytes()) throw new Error('not enough free space');
+            await putFile(file, showProgress);
+        } catch (err) {
+            failed.push(`${file.name} (${err.message})`);
         }
-    };
+    }
+    // Status line only: a blocking alert() would also pause the SSE handler.
+    statusText.textContent = failed.length
+        ? `Uploaded ${uploadQueue.length - failed.length} of ${uploadQueue.length}. Failed: ${failed.join(', ')}`
+        : 'Upload complete';
+    uploadQueue.length = 0;
+    uploading = false;
+}
 
-    xhr.onload = () => {
-        if (xhr.status === 204) {
-            // Status line only: a blocking alert() would also pause the SSE handler,
-            // so the new file wouldn't appear in the list until it was dismissed.
-            statusText.innerText = "Upload complete";
-            fileInput.value = "";
-        } else {
-            statusText.innerText = "Error: " + (xhr.responseText || xhr.status);
-            if (xhr.status === 413) alert("Upload blocked: Not enough free space");
-        }
-    };
+filePicker.addEventListener('change', () => {
+    uploadFiles(filePicker.files);
+    filePicker.value = ''; // so choosing the same file again still fires `change`
+});
 
-    xhr.onerror = () => statusText.innerText = "Error: upload failed";
-    xhr.send(file);
-};
+// A drag of files, as opposed to one that carries text headed for the text box.
+function isFileDrag(e) {
+    const { types } = e.dataTransfer;
+    return types.includes('Files') && !(e.target === textArea && types.includes('text/plain'));
+}
+
+// Left alone, the browser opens a dropped file in place of the page.
+document.addEventListener('dragover', (e) => {
+    if (isFileDrag(e)) e.preventDefault();
+});
+document.addEventListener('drop', (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    uploadFiles(e.dataTransfer.files);
+});
+
+document.addEventListener('paste', (e) => {
+    const { types, files } = e.clipboardData;
+    // Some apps add a picture of the copied text to the clipboard: that pastes as text.
+    if (types.includes('text/plain') || !files.length) return;
+    e.preventDefault();
+    uploadFiles(files);
+});
 
 // Human-readable byte count for the file list.
 function formatSize(bytes) {

@@ -64,6 +64,7 @@
             margin-top: 10px;
             font-size: 14px;
             color: #888;
+            overflow-wrap: anywhere; /* it names files */
         }
 
         #fileDisplay {
@@ -155,9 +156,7 @@
 
     <div class="file-section">
         <h3>File Vault</h3>
-        <input type="file" id="filePicker">
-        <br>
-        <button onclick="uploadFile()">Upload File</button>
+        <input type="file" id="filePicker" multiple>
         <div id="status">Ready.</div>
     </div>
 
@@ -166,7 +165,7 @@
         <ul id="fileList" style="list-style-type: none; padding: 0;"></ul>
     </div>
 
-    <script type="module" src="script.js?v13"></script>
+    <script type="module" src="script.js?v14"></script>
 </body>
 
 </html>
