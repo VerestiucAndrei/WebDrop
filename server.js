@@ -49,6 +49,20 @@ function safeName(raw) {
     return name;
 }
 
+// The name for the n-th copy: `image.jpg` → `image (1).jpg`. The stem is cut down as far
+// as needed to keep the result within the filesystem's 255-byte limit on names.
+function numberedName(name, n) {
+    if (n === 0) return name;
+    let ext = path.extname(name);
+    // A very long "extension" is a dot inside a title; keeping it whole could leave no
+    // room for the number.
+    if (Buffer.byteLength(ext) > 32) ext = '';
+    const suffix = ` (${n})${ext}`;
+    const stem = Array.from(name.slice(0, name.length - ext.length)); // whole code points
+    while (stem.length && Buffer.byteLength(stem.join('') + suffix) > 255) stem.pop();
+    return stem.join('') + suffix;
+}
+
 // Space uploads may still use: the disk's free space minus the OS reserve.
 function spareBytes() {
     const { bavail, bsize } = fs.statfsSync(DATA);
@@ -188,10 +202,9 @@ async function handle(req, res) {
                 res.writeHead(413).end('Not enough free space');
                 return;
             }
-            // Write to a temp file and rename on success so an interrupted upload
-            // can't truncate/destroy an existing same-name file (rename within one
-            // filesystem is atomic). Temp lives in DATA, not UPLOADS, so a crash-
-            // orphaned temp never shows up in the listing or usage total.
+            // Write to a temp file and link it into place only on success, so an
+            // interrupted upload never appears as a file. Temp lives in DATA, not UPLOADS,
+            // so a crash-orphaned temp never shows up in the listing or usage total.
             const tmpPath = path.join(DATA, `.upload-${crypto.randomUUID()}.tmp`);
             const out = fs.createWriteStream(tmpPath);
             const cleanup = () => fs.unlink(tmpPath, () => {});
@@ -203,11 +216,20 @@ async function handle(req, res) {
                 // 'finish' also fires when the client aborts (out closes cleanly);
                 // the abort flag tells a truncated stream apart from a complete one.
                 if (aborted) { cleanup(); return; }
-                fs.rename(tmpPath, filePath, (err) => {
-                    if (err) { cleanup(); res.writeHead(500).end('Write failed'); return; }
-                    res.writeHead(204).end();
-                    broadcastFilesChanged();
-                });
+                // link claims the name and publishes the file in one atomic step. Unlike
+                // rename it fails when the name is taken, so neither an older file nor a
+                // simultaneous upload can be overwritten; try the next number instead.
+                const store = (n) => {
+                    fs.link(tmpPath, path.join(UPLOADS, numberedName(name, n)), (err) => {
+                        if (err?.code === 'EEXIST') { store(n + 1); return; }
+                        if (err) { cleanup(); res.writeHead(500).end('Write failed'); return; }
+                        fs.unlink(tmpPath, () => {
+                            res.writeHead(204).end();
+                            broadcastFilesChanged();
+                        });
+                    });
+                };
+                store(0);
             });
             return;
         }
@@ -321,6 +343,43 @@ function selftest() {
             const dl = await fetch(`${base}/api/files/${encodeURIComponent(odd)}`);
             const sent = decodeURIComponent((dl.headers.get('content-disposition') || '').split("''")[1] || '');
             check(dl.status === 200 && sent === odd, 'non-ASCII file name downloads with its name intact');
+
+            // a taken name must never be overwritten: later uploads become numbered copies
+            const put = (name, body) => fetch(`${base}/api/files/${encodeURIComponent(name)}`, { method: 'PUT', body });
+            const get = async (name) => (await fetch(`${base}/api/files/${encodeURIComponent(name)}`)).text();
+            await put('image.jpg', 'first');
+            const dup = await put('image.jpg', 'second');
+            await put('image.jpg', 'third');
+            check(
+                dup.status === 204 && (await dup.text()) === ''
+                    && (await get('image.jpg')) === 'first'
+                    && (await get('image (1).jpg')) === 'second'
+                    && (await get('image (2).jpg')) === 'third',
+                'same name uploaded again keeps every copy, answering an empty 204',
+            );
+
+            await Promise.all(['a', 'b', 'c'].map((body) => put('same.txt', body)));
+            const copies = await Promise.all(['same.txt', 'same (1).txt', 'same (2).txt'].map(get));
+            check(copies.sort().join('') === 'abc', 'simultaneous same-name uploads each keep their own file');
+            check(!fs.readdirSync(DATA).some((f) => f.endsWith('.tmp')), 'uploads leave no temp file behind');
+
+            // a name near the filesystem's 255-byte limit is shortened so the number still fits
+            const long = 'ă'.repeat(125) + '.txt';
+            await put(long, 'old');
+            const longDup = await put(long, 'new');
+            check(
+                longDup.status === 204 && (await get(long)) === 'old' && (await get('ă'.repeat(123) + ' (1).txt')) === 'new',
+                'long duplicate name is shortened to fit',
+            );
+
+            // a dot early in a long title is not an extension, so the end of the name is cut
+            const dotted = 'a.' + 'x'.repeat(251);
+            await put(dotted, 'old');
+            const dottedDup = await put(dotted, 'new');
+            check(
+                dottedDup.status === 204 && (await get(dotted.slice(0, 251) + ' (1)')) === 'new',
+                'long duplicate name with an early dot is shortened to fit',
+            );
 
             // upload bigger than the disk's spare space is refused before any body is read
             const tooBig = await new Promise((resolve, reject) => {
