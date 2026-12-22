@@ -15,7 +15,7 @@ It is one static page served by a small Node.js server with **zero dependencies*
 * **Frontend:** `public/index.html` + `public/script.js`, plain HTML/CSS and vanilla JavaScript. No framework, no build step.
 * **Backend:** `server.js`, Node.js standard library only.
   * **Text sync:** edits are POSTed to the server and pushed to every open page over Server-Sent Events. The text is saved to `data/clip.txt`, so it survives a restart.
-  * **Files:** stored on disk in `data/uploads/`. Uploads stream to a temp file first and are moved into place only once complete, so an interrupted upload can't damage an existing file. Every upload or delete tells all open pages to refresh their file list. Uploads are refused if they would leave less than 2 GB free on the disk, so the vault can't fill up the operating system's space.
+  * **Files:** stored on disk in `data/uploads/`. Uploads stream to a temp file first and are linked into place only once complete, so an interrupted upload never shows up as a file, and an upload with a taken name becomes a numbered copy instead of replacing the old one (the `data/` folder needs a filesystem with hard links, so not FAT or exFAT). Every upload or delete tells all open pages to refresh their file list. Uploads are refused if they would leave less than 2 GB free on the disk, so the vault can't fill up the operating system's space.
 * **Access control:** the server listens on `127.0.0.1` only and is exposed to your tailnet with `tailscale serve`. There is no login: any device on your tailnet can use it, and nothing outside it can reach it. Text edits must carry an `X-Client-Id` header, which a browser won't let another website send, so a page open on one of your devices can't overwrite your text.
 
 ## Running it
@@ -68,6 +68,7 @@ This starts the server on a random port with a throwaway data folder and checks,
 
 * text round trip, and that a text edit without `X-Client-Id` is refused;
 * upload, list, download and delete, including a file name with diacritics and an emoji;
+* that uploading a taken name, even several at once, keeps every file;
 * that an upload bigger than the free disk space is refused before any of it is read;
 * that path-traversal file names and malformed URLs are rejected without crashing the server.
 
@@ -86,7 +87,7 @@ It never touches the real `data/` folder, so it's safe to run anywhere. CI runs 
 | `GET` / `POST` | `/api/clip` | Read / replace the shared text (`POST` needs an `X-Client-Id` header) |
 | `GET` | `/api/clip/stream` | SSE stream of text updates, plus `files` events when the file list changes |
 | `GET` | `/api/files` | List files with sizes, plus `totalBytes` and `maxBytes` (used + remaining upload space) |
-| `PUT` | `/api/files/:name` | Upload a file; the request body is the raw file bytes |
+| `PUT` | `/api/files/:name` | Upload a file; the request body is the raw file bytes. Nothing is overwritten: if the name is taken, the file is stored as `name (1).ext`, `name (2).ext` and so on (a very long name is shortened to fit the number) |
 | `GET` / `DELETE` | `/api/files/:name` | Download / delete a file |
 
 ## License
