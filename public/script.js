@@ -261,12 +261,25 @@ window.loadFiles = function () {
             const line = document.createElement('li');
             line.className = 'file-row';
 
+            const fileUrl = '/api/files/' + encodeURIComponent(file.name);
+
             const nameSpan = document.createElement('span');
             nameSpan.className = 'file-name';
             const meta = Number.isFinite(file.mtime)
                 ? `${formatSize(file.size)} · ${formatDate(file.mtime)}`
                 : formatSize(file.size);
-            nameSpan.textContent = `${file.name} — ${meta}`;
+            const nameLink = document.createElement('a');
+            nameLink.href = fileUrl + '?inline=1';
+            nameLink.textContent = file.name;
+            // The server says which types it will show. Those open in a new tab, so this page
+            // (and any unsent text) stays put; the rest download without a blank tab.
+            if (file.inline) {
+                nameLink.target = '_blank';
+                nameLink.rel = 'noopener';
+            } else {
+                nameLink.download = file.name;
+            }
+            nameSpan.append(nameLink, ` — ${meta}`);
 
             const buttonGroup = document.createElement('div');
             buttonGroup.className = 'file-actions';
@@ -277,7 +290,7 @@ window.loadFiles = function () {
                 // Anchor + download attr instead of window.open('_blank') so no blank
                 // tab flashes; server sends Content-Disposition: attachment.
                 const a = document.createElement('a');
-                a.href = '/api/files/' + encodeURIComponent(file.name);
+                a.href = fileUrl;
                 a.download = file.name;
                 a.click();
             };
