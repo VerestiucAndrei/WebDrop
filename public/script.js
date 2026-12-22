@@ -19,17 +19,45 @@ window.refreshApp = function () {
 const textArea = document.getElementById('clip');
 
 // ---- Text sync ----
-// Push local edits (debounced so we POST once typing pauses, not per keystroke).
+// The box holds unsent text while `version` is ahead of `savedVersion`. Until the server
+// confirms it, incoming text never replaces it: unsent local text wins.
+let version = 0;
+let savedVersion = 0;
+let saving = false;
 let saveTimer;
-textArea.addEventListener('input', () => {
+
+function scheduleSave(delay) {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-        fetch('/api/clip', {
+    saveTimer = setTimeout(save, delay);
+}
+
+// One POST at a time, so an older text can't overtake a newer one.
+async function save() {
+    if (saving || version === savedVersion) return;
+    saving = true;
+    const sentVersion = version;
+    let ok = false;
+    try {
+        const res = await fetch('/api/clip', {
             method: 'POST',
             headers: { 'X-Client-Id': clientId },
             body: textArea.value,
+            // A stalled mobile connection would otherwise block every later save.
+            signal: AbortSignal.timeout(30000),
         });
-    }, 200);
+        ok = res.ok;
+    } catch {
+        // Unreachable or timed out; retried below.
+    }
+    saving = false;
+    if (ok) savedVersion = sentVersion;
+    if (version !== savedVersion) scheduleSave(ok ? 200 : 2000);
+}
+
+// Debounced so we POST once typing pauses, not per keystroke.
+textArea.addEventListener('input', () => {
+    version++;
+    scheduleSave(200);
 });
 
 // Receive remote edits (and the initial value) via Server-Sent Events.
@@ -39,6 +67,12 @@ const stream = new EventSource('/api/clip/stream?clientId=' + clientId);
 stream.onmessage = (e) => {
     const incoming = JSON.parse(e.data);
     if (textArea.value === incoming) return;
+    if (version !== savedVersion) {
+        // Refused. Counting it as a change makes a POST already in flight send again,
+        // in case the server took this write after ours.
+        version++;
+        return;
+    }
     const { selectionStart, selectionEnd } = textArea;
     textArea.value = incoming;
     // ponytail: naive caret restore — clamps to new length, doesn't re-map offsets
@@ -52,7 +86,10 @@ stream.onmessage = (e) => {
 // device, including the iOS Shortcut) and on every (re)connect, which also covers
 // iOS resuming a suspended tab and any events missed while disconnected.
 stream.addEventListener('files', () => loadFiles());
-stream.onopen = () => loadFiles();
+stream.onopen = () => {
+    loadFiles();
+    save(); // the server is reachable again, so don't wait for the retry timer
+};
 
 // ---- Files ----
 window.deleteFile = function (fileName) {

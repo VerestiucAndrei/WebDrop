@@ -77,7 +77,7 @@ It never touches the real `data/` folder, so it's safe to run anywhere. CI runs 
 
 * **No login, on purpose.** It is a single-user tool, and Tailscale already authenticates every device. Adding accounts would add attack surface without adding protection.
 * **Zero dependencies.** There is no `package.json` and nothing to `npm install`. Nothing needs auditing or patching, and deploying is just `git pull` and a restart.
-* **Last writer wins.** Every edit sends the whole text, debounced by 200 ms. If two devices edit at the same moment, the later edit wins. That's fine for one person moving text between devices; real-time collaboration would need OT or CRDTs.
+* **Last writer wins.** Every edit sends the whole text, debounced by 200 ms. If two devices edit at the same moment, the later edit wins. Text that hasn't reached the server yet stays in the box and is retried until it does, then replaces whatever other devices wrote in the meantime. That's fine for one person moving text between devices; real-time collaboration would need OT or CRDTs.
 
 ## API
 
