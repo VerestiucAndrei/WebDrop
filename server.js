@@ -53,7 +53,10 @@ function safeName(raw) {
 // as needed to keep the result within the filesystem's 255-byte limit on names.
 function numberedName(name, n) {
     if (n === 0) return name;
-    const ext = path.extname(name);
+    let ext = path.extname(name);
+    // A very long "extension" is a dot inside a title; keeping it whole could leave no
+    // room for the number.
+    if (Buffer.byteLength(ext) > 32) ext = '';
     const suffix = ` (${n})${ext}`;
     const stem = Array.from(name.slice(0, name.length - ext.length)); // whole code points
     while (stem.length && Buffer.byteLength(stem.join('') + suffix) > 255) stem.pop();
@@ -367,6 +370,15 @@ function selftest() {
             check(
                 longDup.status === 204 && (await get(long)) === 'old' && (await get('ă'.repeat(123) + ' (1).txt')) === 'new',
                 'long duplicate name is shortened to fit',
+            );
+
+            // a dot early in a long title is not an extension, so the end of the name is cut
+            const dotted = 'a.' + 'x'.repeat(251);
+            await put(dotted, 'old');
+            const dottedDup = await put(dotted, 'new');
+            check(
+                dottedDup.status === 204 && (await get(dotted.slice(0, 251) + ' (1)')) === 'new',
+                'long duplicate name with an early dot is shortened to fit',
             );
 
             // upload bigger than the disk's spare space is refused before any body is read
