@@ -183,8 +183,9 @@ async function handle(req, res) {
         const files = [];
         for (const name of fs.readdirSync(UPLOADS)) {
             const stat = fs.statSync(path.join(UPLOADS, name), { throwIfNoEntry: false });
-            if (stat) files.push({ name, size: stat.size });
+            if (stat) files.push({ name, size: stat.size, mtime: stat.mtimeMs });
         }
+        files.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
         const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
         sendJson(res, 200, { files, totalBytes, maxBytes: totalBytes + spareBytes() });
         return;
@@ -403,27 +404,56 @@ function selftest() {
             check(forged.status === 403 && (await clip()) === 'hello world', 'clip POST without X-Client-Id rejected');
 
             // file upload -> list -> download -> delete
+            const put = (name, body) => fetch(`${base}/api/files/${encodeURIComponent(name)}`, { method: 'PUT', body });
+            const get = async (name) => (await fetch(`${base}/api/files/${encodeURIComponent(name)}`)).text();
             const payload = crypto.randomBytes(1024);
-            await fetch(`${base}/api/files/selftest.bin`, { method: 'PUT', body: payload });
+            const beforeUpload = Date.now();
+            await put('selftest.bin', payload);
+            const afterUpload = Date.now();
             const list = await (await fetch(`${base}/api/files`)).json();
             const entry = list.files.find((f) => f.name === 'selftest.bin');
+            const expectedMtime = fs.statSync(path.join(UPLOADS, 'selftest.bin')).mtimeMs;
             check(entry && entry.size === 1024, 'uploaded file appears in list with correct size');
+            check(
+                entry && typeof entry.mtime === 'number'
+                    && entry.mtime === expectedMtime
+                    && entry.mtime >= beforeUpload - 5000 && entry.mtime <= afterUpload + 5000,
+                'uploaded file entry includes mtime in ms',
+            );
             const got = Buffer.from(await (await fetch(`${base}/api/files/selftest.bin`)).arrayBuffer());
             check(got.equals(payload), 'download returns identical bytes');
             await fetch(`${base}/api/files/selftest.bin`, { method: 'DELETE' });
             const after = await (await fetch(`${base}/api/files`)).json();
             check(!after.files.some((f) => f.name === 'selftest.bin'), 'delete removes the file');
 
+            // listing is sorted newest first by mtime (neither ascending nor descending alphabetical),
+            // with an alphabetical tie-break when two files share the same timestamp
+            const nowSec = Math.floor(Date.now() / 1000);
+            const setMtimeSec = (name, sec) => fs.utimesSync(path.join(UPLOADS, name), sec, sec);
+            await put('b-old.txt', '1');
+            setMtimeSec('b-old.txt', nowSec - 30);
+            await put('z-tie.txt', '2');
+            setMtimeSec('z-tie.txt', nowSec - 20);
+            await put('a-tie.txt', '3');
+            setMtimeSec('a-tie.txt', nowSec - 20);
+            await put('m-newest.txt', '4');
+            const sorted = (await (await fetch(`${base}/api/files`)).json()).files.map((f) => f.name);
+            check(
+                JSON.stringify(sorted) === JSON.stringify(['m-newest.txt', 'a-tie.txt', 'z-tie.txt', 'b-old.txt']),
+                'file list is sorted newest first with alphabetical tie-break',
+            );
+            for (const name of sorted) {
+                await fetch(`${base}/api/files/${encodeURIComponent(name)}`, { method: 'DELETE' });
+            }
+
             // non-Latin-1 names (diacritics, emoji from a phone) must survive the download header
             const odd = 'poză (1) 📷.txt';
-            await fetch(`${base}/api/files/${encodeURIComponent(odd)}`, { method: 'PUT', body: 'x' });
+            await put(odd, 'x');
             const dl = await fetch(`${base}/api/files/${encodeURIComponent(odd)}`);
             const sent = decodeURIComponent((dl.headers.get('content-disposition') || '').split("''")[1] || '');
             check(dl.status === 200 && sent === odd, 'non-ASCII file name downloads with its name intact');
 
             // a taken name must never be overwritten: later uploads become numbered copies
-            const put = (name, body) => fetch(`${base}/api/files/${encodeURIComponent(name)}`, { method: 'PUT', body });
-            const get = async (name) => (await fetch(`${base}/api/files/${encodeURIComponent(name)}`)).text();
             await put('image.jpg', 'first');
             const dup = await put('image.jpg', 'second');
             await put('image.jpg', 'third');

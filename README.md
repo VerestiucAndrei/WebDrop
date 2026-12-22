@@ -87,7 +87,7 @@ It never touches the real `data/` folder, so it's safe to run anywhere. CI runs 
 | --- | --- | --- |
 | `GET` / `POST` | `/api/clip` | Read / replace the shared text (`POST` needs an `X-Client-Id` header) |
 | `GET` | `/api/clip/stream` | SSE stream of text updates, plus `files` events when the file list changes |
-| `GET` | `/api/files` | List files with sizes, plus `totalBytes` and `maxBytes` (used + remaining upload space) |
+| `GET` | `/api/files` | List files newest first with sizes and modification times (`mtime`, ms since epoch), plus `totalBytes` and `maxBytes` (used + remaining upload space) |
 | `PUT` | `/api/files/:name` | Upload a file; the request body is the raw file bytes. Nothing is overwritten: if the name is taken, the file is stored as `name (1).ext`, `name (2).ext` and so on (a very long name is shortened to fit the number) |
 | `GET` / `DELETE` | `/api/files/:name` | Download / delete a file |
 

@@ -263,7 +263,10 @@ window.loadFiles = function () {
 
             const nameSpan = document.createElement('span');
             nameSpan.className = 'file-name';
-            nameSpan.textContent = `${file.name} — ${formatSize(file.size)}`;
+            const meta = Number.isFinite(file.mtime)
+                ? `${formatSize(file.size)} · ${formatDate(file.mtime)}`
+                : formatSize(file.size);
+            nameSpan.textContent = `${file.name} — ${meta}`;
 
             const buttonGroup = document.createElement('div');
             buttonGroup.className = 'file-actions';
@@ -335,6 +338,14 @@ function formatSize(bytes) {
     let n = bytes, i = 0;
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
     return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+// Human-readable upload date; includes the year only for files from another year.
+function formatDate(ms) {
+    const d = new Date(ms);
+    const opts = { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' };
+    if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+    return d.toLocaleString(undefined, opts);
 }
 
 // Update the usage bar. maxBytes = used + what the disk can still take, so it moves
