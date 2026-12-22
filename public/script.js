@@ -323,7 +323,7 @@ window.loadFiles = function () {
 };
 
 // ---- Uploads ----
-const statusText = document.getElementById('statusText');
+const statusText = document.getElementById('status');
 const statusPercent = document.getElementById('statusPercent');
 const filePicker = document.getElementById('filePicker');
 const uploadQueue = []; // the files of the current run, kept until its last one is done
@@ -379,8 +379,7 @@ async function uploadFiles(files) {
         const file = uploadQueue[i];
         const showProgress = (percent) => {
             const text = `${i + 1} of ${uploadQueue.length}: ${file.name}`;
-            // Screen readers announce every write to this text (the percentage is hidden from
-            // them), so write it only when it changes.
+            // Screen readers announce every write to this text, so write it only when it changes.
             if (statusText.textContent !== text) statusText.textContent = text;
             statusPercent.textContent = `, ${percent}%`;
         };

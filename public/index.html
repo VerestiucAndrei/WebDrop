@@ -119,14 +119,14 @@
         }
 
         input[type="file"] {
-            width: 100%;
+            max-width: 100%;
         }
 
         input[type="file"]::file-selector-button {
             margin-right: 10px;
         }
 
-        #status {
+        #uploadStatus {
             margin-top: 10px;
             font-size: 14px;
             color: #888;
@@ -177,12 +177,12 @@
         .file-name {
             min-width: 0;
             overflow-wrap: anywhere;
-            padding: 13px 0 7px; /* less below: wrapped buttons sit right under it and win taps */
+            padding: 14px 0 8px; /* less below: with the buttons' own padding it is still 14px */
         }
 
         .file-name a {
             position: relative; /* or a date wrapping underneath would take the taps below the name */
-            padding: 13px 0;
+            padding: 14px 0;
         }
 
         .file-actions {
@@ -257,7 +257,8 @@
     <section id="files" aria-labelledby="filesHeading">
         <h2 id="filesHeading">File Vault</h2>
         <input type="file" id="filePicker" multiple>
-        <div id="status" role="status"><span id="statusText">Ready.</span><span id="statusPercent" aria-hidden="true"></span></div>
+        <!-- The percentage is outside the live region, or every step would be announced. -->
+        <div id="uploadStatus"><span id="status" role="status">Ready.</span><span id="statusPercent"></span></div>
         <ul id="fileList" role="list" aria-label="Uploaded files">
             <li>Loading files</li>
         </ul>
