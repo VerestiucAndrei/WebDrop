@@ -127,6 +127,9 @@ function parseRange(header, size) {
     return start < size ? { start, end } : false;
 }
 
+// Whether an If-Match / If-None-Match header, a list of ETags or `*`, names this one.
+const namesTag = (header, etag) => header.split(',').some((tag) => [etag, '*'].includes(tag.trim()));
+
 // Sends an uploaded file, or the byte range asked for so an interrupted download can resume.
 function sendFile(req, res, filePath, name) {
     let fd;
@@ -136,26 +139,31 @@ function sendFile(req, res, filePath, name) {
         res.writeHead(404).end('Not found');
         return;
     }
-    const refuse = (code, headers, body) => {
+    const reply = (code, headers, body) => { // an answer without the file's bytes
         fs.closeSync(fd);
         res.writeHead(code, headers).end(body);
     };
     // Everything below describes this open file, so one deleted or replaced mid-request
     // can't have its bytes sent under another file's headers.
     const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) return refuse(404, {}, 'Not found');
+    if (!stat.isFile()) return reply(404, {}, 'Not found');
     const size = Number(stat.size);
     // Uploads never rewrite a file, so new content under an old name gets a new ETag. There is
     // deliberately no Last-Modified: its one-second resolution would let a resume splice
     // together two files written in the same second.
     const etag = `"${stat.ino}-${stat.size}-${stat.mtimeNs}"`;
+    // 'no-cache': the same name may hold a different file next time, so always ask again.
+    const caching = { 'ETag': etag, 'Cache-Control': 'no-cache' };
     // Resumed downloads say which content they started with: Firefox in If-Match (refused if
     // it is gone), Chrome in If-Range (answered with the whole current file).
     const ifMatch = req.headers['if-match'];
-    if (ifMatch && ifMatch !== etag) return refuse(412);
+    if (ifMatch && !namesTag(ifMatch, etag)) return reply(412);
+    // A browser checking its cached copy. This comparison ignores the weak marker.
+    const ifNoneMatch = req.headers['if-none-match'];
+    if (ifNoneMatch && namesTag(ifNoneMatch.replaceAll('W/', ''), etag)) return reply(304, caching);
     const ifRange = req.headers['if-range'];
     const range = !ifRange || ifRange === etag ? parseRange(req.headers.range, size) : null;
-    if (range === false) return refuse(416, { 'Content-Range': `bytes */${size}` });
+    if (range === false) return reply(416, { 'Content-Range': `bytes */${size}` });
 
     const type = new URL(req.url, `http://${HOST}`).searchParams.get('inline') === '1' && inlineType(name);
     // RFC 5987 filename*: a raw name with a character outside Latin-1 (ă, emoji)
@@ -169,8 +177,7 @@ function sendFile(req, res, filePath, name) {
         ...(range && { 'Content-Range': `bytes ${range.start}-${range.end}/${size}` }),
         'X-Content-Type-Options': 'nosniff', // never guess a type other than the one above
         'Accept-Ranges': 'bytes',
-        'ETag': etag,
-        'Cache-Control': 'no-cache', // the same name may hold a different file next time
+        ...caching,
     });
     // pipeline destroys the read stream on client disconnect (closing the fd)
     // and handles read errors instead of letting them crash the process.
@@ -826,6 +833,21 @@ function selftest() {
                 'If-Range against a replaced file sends the whole new one',
             );
             check((await ranged('bytes=500-', { 'If-Match': etag })).status === 412, 'If-Match against a replaced file is refused');
+            const current = replaced.headers.get('etag');
+            for (const tags of ['*', `"stale", ${current}`]) {
+                check((await ranged('bytes=500-', { 'If-Match': tags })).status === 206, `If-Match accepts ${tags}`);
+            }
+
+            // a browser re-checking its cached copy gets no body back
+            for (const tags of [current, `W/${current}`, `"stale", ${current}`, '*']) {
+                const r = await ranged(null, { 'If-None-Match': tags });
+                check(
+                    r.status === 304 && r.body.length === 0 && r.headers.get('etag') === current,
+                    `If-None-Match ${tags} answers 304`,
+                );
+            }
+            const stale = await ranged(null, { 'If-None-Match': etag });
+            check(stale.status === 200 && stale.body.equals(other), 'If-None-Match with an old ETag sends the new file');
 
             // answers without a body must still close the file
             const { openSync, closeSync } = fs;
@@ -836,10 +858,11 @@ function selftest() {
             try {
                 await ranged('bytes=5000-');
                 await ranged(null, { 'If-Match': '"stale"' });
+                await ranged(null, { 'If-None-Match': current });
             } finally {
                 Object.assign(fs, { openSync, closeSync });
             }
-            check(opened.length === 2 && opened.join() === closed.join(), '416 and 412 replies close the file');
+            check(opened.length === 3 && opened.join() === closed.join(), '416, 412 and 304 replies close the file');
 
             // replaced just before the bytes are read: headers and body still come from one file
             await put('swap.bin', 'old content');
