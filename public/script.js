@@ -32,6 +32,12 @@ function scheduleSave(delay) {
     saveTimer = setTimeout(save, delay);
 }
 
+function endSnapshotWait() {
+    if (!awaitingSnapshot) return;
+    awaitingSnapshot = false;
+    scheduleSave(200); // confirms a send made while waiting; does nothing if all is saved
+}
+
 // One POST at a time: parallel ones could arrive in the wrong order.
 async function save() {
     if (saving || version === savedVersion) return;
@@ -54,10 +60,11 @@ async function save() {
     }
     saving = false;
     // A connection's first message can be older than this send and, if large, still be
-    // downloading. Stay unsent until it has arrived, so that it gets refused.
-    const confirmed = ok && !awaitingSnapshot;
-    if (confirmed) savedVersion = sentVersion;
-    if (version !== savedVersion) scheduleSave(confirmed ? 200 : 2000);
+    // downloading, so the text stays unsent until that message has been refused. Don't
+    // repeat it meanwhile: every repeat would overwrite other devices' edits.
+    if (ok && awaitingSnapshot && version === sentVersion) return; // endSnapshotWait() resumes
+    if (ok && !awaitingSnapshot) savedVersion = sentVersion;
+    if (version !== savedVersion) scheduleSave(ok ? 200 : 2000);
 }
 
 // Debounced so we POST once typing pauses, not per keystroke.
@@ -71,7 +78,7 @@ textArea.addEventListener('input', () => {
 // so this is the only way the server can skip echoing our own edits back to us.
 const stream = new EventSource('/api/clip/stream?clientId=' + clientId);
 stream.onmessage = (e) => {
-    awaitingSnapshot = false;
+    endSnapshotWait();
     const incoming = JSON.parse(e.data);
     if (textArea.value === incoming) return;
     if (version !== savedVersion) {
@@ -98,8 +105,7 @@ stream.onopen = () => {
     loadFiles();
     save(); // the server is reachable again, so don't wait for the retry timer
 };
-// A dropped connection's first message can no longer arrive.
-stream.onerror = () => (awaitingSnapshot = false);
+stream.onerror = endSnapshotWait; // a dropped connection's first message can't arrive
 
 // ---- Files ----
 window.deleteFile = function (fileName) {
