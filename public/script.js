@@ -25,6 +25,7 @@ let version = 0;
 let savedVersion = 0;
 let saving = false;
 let saveTimer;
+let awaitingSnapshot = false; // from a (re)connect until the stream's first message
 
 function scheduleSave(delay) {
     clearTimeout(saveTimer);
@@ -52,8 +53,11 @@ async function save() {
         // Unreachable or timed out; retried below.
     }
     saving = false;
-    if (ok) savedVersion = sentVersion;
-    if (version !== savedVersion) scheduleSave(ok ? 200 : 2000);
+    // A connection's first message can be older than this send and, if large, still be
+    // downloading. Stay unsent until it has arrived, so that it gets refused.
+    const confirmed = ok && !awaitingSnapshot;
+    if (confirmed) savedVersion = sentVersion;
+    if (version !== savedVersion) scheduleSave(confirmed ? 200 : 2000);
 }
 
 // Debounced so we POST once typing pauses, not per keystroke.
@@ -67,6 +71,7 @@ textArea.addEventListener('input', () => {
 // so this is the only way the server can skip echoing our own edits back to us.
 const stream = new EventSource('/api/clip/stream?clientId=' + clientId);
 stream.onmessage = (e) => {
+    awaitingSnapshot = false;
     const incoming = JSON.parse(e.data);
     if (textArea.value === incoming) return;
     if (version !== savedVersion) {
@@ -89,9 +94,12 @@ stream.onmessage = (e) => {
 // iOS resuming a suspended tab and any events missed while disconnected.
 stream.addEventListener('files', () => loadFiles());
 stream.onopen = () => {
+    awaitingSnapshot = true;
     loadFiles();
     save(); // the server is reachable again, so don't wait for the retry timer
 };
+// A dropped connection's first message can no longer arrive.
+stream.onerror = () => (awaitingSnapshot = false);
 
 // ---- Files ----
 window.deleteFile = function (fileName) {
