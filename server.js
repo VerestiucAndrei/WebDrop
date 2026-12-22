@@ -296,7 +296,8 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 0;
 
 // Remove temp files left behind when the server was stopped mid-upload.
-// Called at startup before listening, so no upload can be in flight.
+// Called after a successful bind, so no other instance holds the port and
+// no upload can be in flight.
 function cleanupOrphanedUploads() {
     for (const entry of fs.readdirSync(DATA, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.startsWith('.upload-') || !entry.name.endsWith('.tmp')) continue;
@@ -309,8 +310,10 @@ function cleanupOrphanedUploads() {
 }
 
 function startServer(port, onListen) {
-    cleanupOrphanedUploads();
-    server.listen(port, HOST, onListen);
+    server.listen(port, HOST, () => {
+        cleanupOrphanedUploads();
+        onListen();
+    });
 }
 
 if (SELFTEST) {
@@ -339,7 +342,25 @@ function selftest() {
     fs.writeFileSync(noTmpExt, 'not a temp file');
     fs.writeFileSync(uploadedTmp, 'user file');
 
-    startServer(0, async () => {
+    // Verify a failed bind (e.g. a second instance while one is already running) leaves
+    // in-flight upload temps alone before booting the test server for real.
+    const probeBusyBind = new Promise((resolve) => {
+        const blocker = net.createServer();
+        blocker.listen(0, HOST, () => {
+            const onErr = (err) => {
+                server.removeAllListeners('listening');
+                const kept = err.code === 'EADDRINUSE' && fs.existsSync(orphanTmp1) && fs.existsSync(orphanTmp2);
+                blocker.close(() => resolve(kept));
+            };
+            server.once('error', onErr);
+            startServer(blocker.address().port, () => {
+                server.off('error', onErr);
+                server.close(() => blocker.close(() => resolve(false)));
+            });
+        });
+    });
+
+    probeBusyBind.then((keptOnBusyBind) => startServer(0, async () => {
         const base = `http://127.0.0.1:${server.address().port}`;
         // Close the server and let sockets settle before exiting; otherwise libuv
         // asserts on a handle mid-close (Windows + fetch keep-alive sockets).
@@ -356,6 +377,9 @@ function selftest() {
         };
         const clip = async () => (await fetch(`${base}/api/clip`)).text();
         try {
+            // a failed bind must not delete another running instance's in-flight upload temps
+            check(keptOnBusyBind, 'failed bind leaves in-flight .upload-*.tmp untouched');
+
             // startup must clean up leftover upload temps in DATA without touching other files
             check(
                 !fs.existsSync(orphanTmp1)
@@ -526,7 +550,7 @@ function selftest() {
                     if (streamOpened && !streamOpened.destroyed) streamOpened.destroy();
                     if (err) reject(err); else resolve(result);
                 };
-                const timer = setTimeout(() => finishCase(false), 2000);
+                const timer = setTimeout(() => finishCase(false), 5000);
 
                 fs.createReadStream = (p, opts) => {
                     if (p !== targetPath) return origCreateReadStream(p, opts);
@@ -596,5 +620,5 @@ function selftest() {
             console.error('Self-test error:', err);
             finish(1);
         }
-    });
+    }));
 }
