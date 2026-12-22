@@ -2,7 +2,7 @@
 
 [![Self-test](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml/badge.svg)](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml)
 
-A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload (choose, drop or paste several files at once), download and delete files from any of them, using whatever disk space the host has. A Copy button takes the whole text, and any `http(s)` links in it are listed under the box, ready to tap.
+A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload (choose, drop or paste several files at once), download and delete files from any of them, using whatever disk space the host has. Tapping a file name opens PDFs, plain text and common photo, audio and video formats in the browser, where the browser can display them. A Copy button takes the whole text, and any `http(s)` links in it are listed under the box, ready to tap.
 
 It is one static page served by a small Node.js server with **zero dependencies**, reached privately over a [Tailscale](https://tailscale.com/) tailnet.
 
@@ -68,6 +68,8 @@ This starts the server on a random port with a throwaway data folder and checks,
 
 * text round trip, and that a text edit without `X-Client-Id` is refused;
 * upload, list, download and delete, including a file name with diacritics and an emoji;
+* that only allow-listed types are shown in the browser, so HTML and SVG uploads always download;
+* byte ranges (valid, invalid and past the end), and that a replaced or deleted file can't be resumed;
 * that uploading a taken name, even several at once, keeps every file;
 * that an upload bigger than the free disk space is refused before any of it is read;
 * that path-traversal file names and malformed URLs are rejected without crashing the server;
@@ -87,9 +89,10 @@ It never touches the real `data/` folder, so it's safe to run anywhere. CI runs 
 | --- | --- | --- |
 | `GET` / `POST` | `/api/clip` | Read / replace the shared text (`POST` needs an `X-Client-Id` header) |
 | `GET` | `/api/clip/stream` | SSE stream of text updates, plus `files` events when the file list changes |
-| `GET` | `/api/files` | List files newest first with sizes and modification times (`mtime`, ms since epoch), plus `totalBytes` and `maxBytes` (used + remaining upload space) |
+| `GET` | `/api/files` | List files newest first with sizes, modification times (`mtime`, ms since epoch) and whether each can be shown in the browser (`inline`), plus `totalBytes` and `maxBytes` (used + remaining upload space) |
 | `PUT` | `/api/files/:name` | Upload a file; the request body is the raw file bytes. Nothing is overwritten: if the name is taken, the file is stored as `name (1).ext`, `name (2).ext` and so on (a very long name is shortened to fit the number) |
-| `GET` / `DELETE` | `/api/files/:name` | Download / delete a file |
+| `GET` | `/api/files/:name` | Download a file. With `?inline=1`, PDFs, plain text and common image, audio and video formats are sent for the browser to show; every other type, HTML and SVG included, still downloads. A single byte `Range` is answered with `206`, so an interrupted download can resume: send the `ETag` back in `If-Range` (a changed file is then sent whole) or `If-Match` (a changed file is then refused with `412`). `If-None-Match` with the current `ETag` is answered with `304` |
+| `DELETE` | `/api/files/:name` | Delete a file |
 
 ## License
 

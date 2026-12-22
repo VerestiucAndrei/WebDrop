@@ -37,6 +37,20 @@ const CONTENT_TYPES = {
     '.svg': 'image/svg+xml',
 };
 
+// Uploads `?inline=1` may show in the browser instead of downloading. This is a security
+// boundary: they open on the same origin as the API, so nothing that can run scripts there
+// (HTML, SVG, XML) may be added. For the same reason text formats are all sent as plain text.
+const TEXT = 'text/plain; charset=utf-8';
+const INLINE_TYPES = {
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif',
+    '.webp': 'image/webp', '.avif': 'image/avif', '.heic': 'image/heic',
+    '.pdf': 'application/pdf',
+    '.txt': TEXT, '.md': TEXT, '.log': TEXT, '.csv': TEXT, '.json': TEXT,
+    '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+    '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav',
+};
+const inlineType = (name) => INLINE_TYPES[path.extname(name).toLowerCase()];
+
 // Reject anything that could escape UPLOADS (path traversal is a trust boundary).
 function safeName(raw) {
     let name;
@@ -99,6 +113,75 @@ function readBody(req) {
             if (!req.complete) reject(new Error('aborted'));
         });
     });
+}
+
+// One `bytes=` range of a `size`-byte file. null: nothing usable, so send the whole file (a
+// server may ignore Range, which also covers several ranges). false: none of it exists.
+function parseRange(header, size) {
+    const [, first, last] = /^bytes=(\d*)-(\d*)$/.exec(header || '') || [];
+    if (!first && !last) return null;
+    if (first && last && Number(last) < Number(first)) return null;
+    // `bytes=-n` asks for the last n bytes.
+    const start = first ? Number(first) : Math.max(0, size - Number(last));
+    const end = first && last ? Math.min(Number(last), size - 1) : size - 1;
+    return start < size ? { start, end } : false;
+}
+
+// Whether an If-Match / If-None-Match header, a list of ETags or `*`, names this one.
+const namesTag = (header, etag) => header.split(',').some((tag) => [etag, '*'].includes(tag.trim()));
+
+// Sends an uploaded file, or the byte range asked for so an interrupted download can resume.
+function sendFile(req, res, filePath, name) {
+    let fd;
+    try {
+        fd = fs.openSync(filePath, 'r');
+    } catch {
+        res.writeHead(404).end('Not found');
+        return;
+    }
+    const reply = (code, headers, body) => { // an answer without the file's bytes
+        fs.closeSync(fd);
+        res.writeHead(code, headers).end(body);
+    };
+    // Everything below describes this open file, so one deleted or replaced mid-request
+    // can't have its bytes sent under another file's headers.
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) return reply(404, {}, 'Not found');
+    const size = Number(stat.size);
+    // Uploads never rewrite a file, so new content under an old name gets a new ETag. There is
+    // deliberately no Last-Modified: its one-second resolution would let a resume splice
+    // together two files written in the same second.
+    const etag = `"${stat.ino}-${stat.size}-${stat.mtimeNs}"`;
+    // 'no-cache': the same name may hold a different file next time, so always ask again.
+    const caching = { 'ETag': etag, 'Cache-Control': 'no-cache' };
+    // Resumed downloads say which content they started with: Firefox in If-Match (refused if
+    // it is gone), Chrome in If-Range (answered with the whole current file).
+    const ifMatch = req.headers['if-match'];
+    if (ifMatch && !namesTag(ifMatch, etag)) return reply(412);
+    // A browser checking its cached copy. This comparison ignores the weak marker.
+    const ifNoneMatch = req.headers['if-none-match'];
+    if (ifNoneMatch && namesTag(ifNoneMatch.replaceAll('W/', ''), etag)) return reply(304, caching);
+    const ifRange = req.headers['if-range'];
+    const range = !ifRange || ifRange === etag ? parseRange(req.headers.range, size) : null;
+    if (range === false) return reply(416, { 'Content-Range': `bytes */${size}` });
+
+    const type = new URL(req.url, `http://${HOST}`).searchParams.get('inline') === '1' && inlineType(name);
+    // RFC 5987 filename*: a raw name with a character outside Latin-1 (ă, emoji)
+    // makes Node throw ERR_INVALID_CHAR.
+    // encodeURIComponent leaves ' ( ) * unescaped, but attr-char forbids them.
+    const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+    res.writeHead(range ? 206 : 200, {
+        'Content-Type': type || 'application/octet-stream',
+        'Content-Disposition': `${type ? 'inline' : 'attachment'}; filename*=UTF-8''${encoded}`,
+        'Content-Length': range ? range.end - range.start + 1 : size,
+        ...(range && { 'Content-Range': `bytes ${range.start}-${range.end}/${size}` }),
+        'X-Content-Type-Options': 'nosniff', // never guess a type other than the one above
+        'Accept-Ranges': 'bytes',
+        ...caching,
+    });
+    // pipeline destroys the read stream on client disconnect (closing the fd)
+    // and handles read errors instead of letting them crash the process.
+    stream.pipeline(fs.createReadStream(filePath, { fd, ...range }), res, () => {});
 }
 
 function serveStatic(req, res) {
@@ -183,7 +266,7 @@ async function handle(req, res) {
         const files = [];
         for (const name of fs.readdirSync(UPLOADS)) {
             const stat = fs.statSync(path.join(UPLOADS, name), { throwIfNoEntry: false });
-            if (stat) files.push({ name, size: stat.size, mtime: stat.mtimeMs });
+            if (stat) files.push({ name, size: stat.size, mtime: stat.mtimeMs, inline: Boolean(inlineType(name)) });
         }
         files.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
         const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
@@ -238,25 +321,7 @@ async function handle(req, res) {
         }
 
         if (req.method === 'GET') {
-            fs.stat(filePath, (err, stat) => {
-                if (res.destroyed) return;
-                if (err || !stat.isFile()) {
-                    res.writeHead(404).end('Not found');
-                    return;
-                }
-                // RFC 5987 filename*: a raw name with a character outside Latin-1 (ă, emoji)
-                // makes Node throw ERR_INVALID_CHAR and takes the whole process down.
-                // encodeURIComponent leaves ' ( ) * unescaped, but attr-char forbids them.
-                const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-                res.writeHead(200, {
-                    'Content-Type': 'application/octet-stream',
-                    'Content-Disposition': `attachment; filename*=UTF-8''${encoded}`,
-                    'Content-Length': stat.size,
-                });
-                // pipeline destroys the read stream on client disconnect (closing the fd)
-                // and handles read errors instead of letting them crash the process.
-                stream.pipeline(fs.createReadStream(filePath), res, () => {});
-            });
+            sendFile(req, res, filePath, name);
             return;
         }
 
@@ -639,23 +704,185 @@ function selftest() {
                 'cancelling a static file request closes the file',
             );
 
-            // a file vanishing between stat and createReadStream must not crash the server
-            await put('vanish-download.bin', 'content');
+            // a read error during a download must not crash the server
+            await put('broken-download.bin', 'content');
             const origCreateReadStream = fs.createReadStream;
-            let unlinkedBeforeRead = false;
+            let readFailed = false;
             fs.createReadStream = (p, opts) => {
-                if (!unlinkedBeforeRead && p === path.join(UPLOADS, 'vanish-download.bin')) {
-                    unlinkedBeforeRead = true;
-                    fs.unlinkSync(p);
+                const rs = origCreateReadStream(p, opts);
+                if (p === path.join(UPLOADS, 'broken-download.bin')) {
+                    rs._read = () => { readFailed = true; rs.destroy(new Error('read failed')); };
                 }
-                return origCreateReadStream(p, opts);
+                return rs;
             };
             try {
-                await fetch(`${base}/api/files/vanish-download.bin`).then((r) => r.arrayBuffer()).catch(() => {});
+                await fetch(`${base}/api/files/broken-download.bin`).then((r) => r.arrayBuffer()).catch(() => {});
             } finally {
                 fs.createReadStream = origCreateReadStream;
             }
-            check(unlinkedBeforeRead && (await fetch(`${base}/api/clip`)).ok, 'server survives a file read error during download');
+            check(readFailed && (await fetch(`${base}/api/clip`)).ok, 'server survives a file read error during download');
+
+            // `?inline=1` shows allow-listed types in the browser. Files share the API's origin,
+            // so anything that could run a script there has to stay an opaque attachment.
+            const fileUrl = (name, query = '') => `${base}/api/files/${encodeURIComponent(name)}${query}`;
+            const remove = (name) => fetch(fileUrl(name), { method: 'DELETE' });
+            const view = async (name, query = '?inline=1') => {
+                await put(name, '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>');
+                const res = await fetch(fileUrl(name, query));
+                await res.arrayBuffer();
+                await remove(name);
+                return {
+                    type: res.headers.get('content-type'),
+                    disposition: res.headers.get('content-disposition').split(';')[0],
+                    nosniff: res.headers.get('x-content-type-options') === 'nosniff',
+                };
+            };
+            const viewable = {
+                'photo.JPG': 'image/jpeg', 'photo.jpeg': 'image/jpeg', 'shot.png': 'image/png', 'pic.heic': 'image/heic',
+                'doc.pdf': 'application/pdf', 'note.txt': 'text/plain; charset=utf-8',
+                'data.json': 'text/plain; charset=utf-8', 'clip.mp4': 'video/mp4', 'song.mp3': 'audio/mpeg',
+            };
+            for (const [name, type] of Object.entries(viewable)) {
+                const v = await view(name);
+                check(v.type === type && v.disposition === 'inline' && v.nosniff, `${name} is shown in the browser as ${type}`);
+            }
+            const scriptable = [
+                'page.html', 'PAGE.HTM', 'drawing.svg', 'drawing.SVGZ', 'page.xhtml', 'feed.xml', 'app.js',
+                'photo.jpg.html', 'noextension',
+            ];
+            for (const name of scriptable) {
+                const v = await view(name);
+                check(
+                    v.type === 'application/octet-stream' && v.disposition === 'attachment' && v.nosniff,
+                    `${name} stays a download with ?inline=1`,
+                );
+            }
+            const plain = await view('photo.jpg', '');
+            check(
+                plain.type === 'application/octet-stream' && plain.disposition === 'attachment',
+                'without ?inline=1 a photo still downloads',
+            );
+            await put('flag.png', 'x');
+            await put('flag.svg', 'x');
+            const flagged = (await (await fetch(`${base}/api/files`)).json()).files;
+            check(
+                flagged.find((f) => f.name === 'flag.png').inline === true
+                    && flagged.find((f) => f.name === 'flag.svg').inline === false,
+                'file list says which files can be viewed',
+            );
+
+            // single byte ranges, so an interrupted download can resume
+            const data = crypto.randomBytes(1000);
+            await put('range.bin', data);
+            const ranged = async (range, extra = {}, name = 'range.bin') => {
+                const res = await fetch(fileUrl(name), { headers: { ...(range && { Range: range }), ...extra } });
+                return { status: res.status, headers: res.headers, body: Buffer.from(await res.arrayBuffer()) };
+            };
+            const whole = await ranged();
+            const etag = whole.headers.get('etag');
+            check(
+                whole.status === 200 && whole.headers.get('accept-ranges') === 'bytes' && /^"[^"]+"$/.test(etag || ''),
+                'download offers ranges and a strong ETag',
+            );
+            const slices = [
+                ['bytes=0-99', 0, 99], ['bytes=900-', 900, 999], ['bytes=-10', 990, 999],
+                ['bytes=900-5000', 900, 999], ['bytes=-5000', 0, 999], ['bytes=999-999', 999, 999],
+            ];
+            for (const [range, start, end] of slices) {
+                const r = await ranged(range);
+                check(
+                    r.status === 206 && r.headers.get('content-range') === `bytes ${start}-${end}/1000`
+                        && r.headers.get('content-length') === String(end - start + 1)
+                        && r.headers.get('etag') === etag && r.body.equals(data.subarray(start, end + 1)),
+                    `${range} answers 206 with exactly those bytes`,
+                );
+            }
+            for (const range of ['bytes=1000-', 'bytes=2000-3000', 'bytes=-0']) {
+                const r = await ranged(range);
+                check(r.status === 416 && r.headers.get('content-range') === 'bytes */1000', `${range} is refused with 416`);
+            }
+            for (const range of ['bytes=5-2', 'bytes=abc', 'bytes=-', 'bytes=0-1,4-5', 'items=0-1']) {
+                const r = await ranged(range);
+                check(r.status === 200 && r.body.equals(data), `${range} is ignored and the whole file sent`);
+            }
+            await put('empty.bin', '');
+            const empty = await ranged(null, {}, 'empty.bin');
+            check(
+                empty.status === 200 && empty.body.length === 0 && (await ranged('bytes=0-', {}, 'empty.bin')).status === 416,
+                'empty file downloads, and has no range to give',
+            );
+
+            // Chrome resumes with If-Range, Firefox with If-Match
+            const resumed = await ranged('bytes=500-', { 'If-Range': etag });
+            check(resumed.status === 206 && resumed.body.equals(data.subarray(500)), 'If-Range with the current ETag resumes');
+            check((await ranged('bytes=500-', { 'If-Match': etag })).status === 206, 'If-Match with the current ETag resumes');
+            // a date can't tell apart two files written in the same second, so it never matches
+            check(
+                (await ranged('bytes=500-', { 'If-Range': new Date().toUTCString() })).status === 200,
+                'If-Range with a date sends the whole file',
+            );
+
+            // same name and size, new content: a resume must not splice the two together
+            const other = crypto.randomBytes(1000);
+            await remove('range.bin');
+            check((await ranged('bytes=500-', { 'If-Range': etag })).status === 404, 'deleted file cannot be resumed');
+            await put('range.bin', other);
+            const replaced = await ranged('bytes=500-', { 'If-Range': etag });
+            check(
+                replaced.status === 200 && replaced.body.equals(other) && replaced.headers.get('etag') !== etag,
+                'If-Range against a replaced file sends the whole new one',
+            );
+            check((await ranged('bytes=500-', { 'If-Match': etag })).status === 412, 'If-Match against a replaced file is refused');
+            const current = replaced.headers.get('etag');
+            for (const tags of ['*', `"stale", ${current}`]) {
+                check((await ranged('bytes=500-', { 'If-Match': tags })).status === 206, `If-Match accepts ${tags}`);
+            }
+
+            // a browser re-checking its cached copy gets no body back
+            for (const tags of [current, `W/${current}`, `"stale", ${current}`, '*']) {
+                const r = await ranged(null, { 'If-None-Match': tags });
+                check(
+                    r.status === 304 && r.body.length === 0 && r.headers.get('etag') === current,
+                    `If-None-Match ${tags} answers 304`,
+                );
+            }
+            const stale = await ranged(null, { 'If-None-Match': etag });
+            check(stale.status === 200 && stale.body.equals(other), 'If-None-Match with an old ETag sends the new file');
+
+            // answers without a body must still close the file
+            const { openSync, closeSync } = fs;
+            const opened = [];
+            const closed = [];
+            fs.openSync = (...args) => { const fd = openSync(...args); opened.push(fd); return fd; };
+            fs.closeSync = (fd) => { closed.push(fd); closeSync(fd); };
+            try {
+                await ranged('bytes=5000-');
+                await ranged(null, { 'If-Match': '"stale"' });
+                await ranged(null, { 'If-None-Match': current });
+            } finally {
+                Object.assign(fs, { openSync, closeSync });
+            }
+            check(opened.length === 3 && opened.join() === closed.join(), '416, 412 and 304 replies close the file');
+
+            // replaced just before the bytes are read: headers and body still come from one file
+            await put('swap.bin', 'old content');
+            const swapPath = path.join(UPLOADS, 'swap.bin');
+            let swapped = false;
+            fs.createReadStream = (p, opts) => {
+                if (!swapped && p === swapPath) {
+                    swapped = true;
+                    fs.unlinkSync(p);
+                    fs.writeFileSync(p, 'NEW CONTENT, LONGER');
+                }
+                return origCreateReadStream(p, opts);
+            };
+            let swapBody;
+            try {
+                swapBody = await get('swap.bin');
+            } finally {
+                fs.createReadStream = origCreateReadStream;
+            }
+            check(swapped && swapBody === 'old content', 'a file replaced mid-request is served whole from the old one');
 
             console.log('\nAll self-tests passed.');
             finish(0);
