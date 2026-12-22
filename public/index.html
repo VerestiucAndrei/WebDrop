@@ -150,7 +150,8 @@
          any event, leaving the links below out of step. The server supplies the text anyway. -->
     <textarea id="clip" placeholder="Paste text here..." autocomplete="off"></textarea>
     <button onclick="copyText()" id="copyButton">Copy</button>
-    <ul id="linkList" aria-label="Links in the text" hidden></ul>
+    <!-- role: WebKit drops list semantics once list-style is none -->
+    <ul id="linkList" role="list" aria-label="Links in the text" hidden></ul>
 
     <div class="file-section">
         <h3>File Vault</h3>

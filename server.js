@@ -490,8 +490,10 @@ function selftest() {
             assert.deepStrictEqual(
                 findLinks('See https://a.example/x?q=1. (https://b.example/Foo_(bar)), then HTTP://C.example!\n'
                     + '“https://d.example” <https://e.example> https://a.example/x?q=1\n'
-                    + 'javascript:alert(1) data:text/html,x ftp://f.example https://.'),
-                ['https://a.example/x?q=1', 'https://b.example/Foo_(bar)', 'HTTP://C.example', 'https://d.example', 'https://e.example'],
+                    + '[https://f.example/p](https://g.example/q) **https://h.example** „https://i.example“\n'
+                    + 'javascript:alert(1) data:text/html,x ftp://j.example https://.'),
+                ['https://a.example/x?q=1', 'https://b.example/Foo_(bar)', 'HTTP://C.example', 'https://d.example', 'https://e.example',
+                    'https://f.example/p', 'https://g.example/q', 'https://h.example', 'https://i.example'],
             );
             check(true, 'links in the text are found, http(s) only, without the punctuation around them');
 

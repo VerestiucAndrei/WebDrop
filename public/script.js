@@ -82,6 +82,8 @@ let shownLinks = '';
 
 // writeText has to be called straight from the tap: iOS Safari refuses it after an await.
 window.copyText = async function () {
+    // An empty box (e.g. before the first message arrives) must not wipe the device's clipboard.
+    if (!textArea.value) return;
     let label = 'Copied';
     try {
         await navigator.clipboard.writeText(textArea.value);
@@ -97,17 +99,21 @@ window.copyText = async function () {
 // The self-test runs this function from the file's source, so it must stay self-contained.
 function findLinks(text) {
     const links = new Set();
-    for (let url of text.match(/https?:\/\/[^\s<>"`]+/gi) ?? []) {
+    // "](" is split apart first: it is where a Markdown link's label ends and its URL starts.
+    for (const match of text.replaceAll('](', '] (').match(/https?:\/\/[^\s<>"`]+/gi) ?? []) {
         // Trim the sentence's punctuation off the end. A closing bracket stays if the URL
-        // itself opened it, as in .../Foo_(bar).
-        for (;;) {
-            const last = url.slice(-1);
-            const opener = { ')': '(', ']': '[', '}': '{' }[last];
-            const unopened = opener && url.split(last).length > url.split(opener).length;
+        // itself opened it, as in .../Foo_(bar). Brackets are counted once per URL, so a
+        // long run of them can't freeze the page.
+        const count = (c) => match.split(c).length - 1;
+        const extra = { ')': count(')') - count('('), ']': count(']') - count('['), '}': count('}') - count('{') };
+        let end = match.length;
+        for (; end > 0; end--) {
+            const last = match[end - 1];
+            if (extra[last] > 0) extra[last]--;
             // The curly quotes are what iOS types for straight ones.
-            if (!unopened && !/[.,;:!?'’”»…]/.test(last)) break;
-            url = url.slice(0, -1);
+            else if (!/[.,;:!?'*‘’“”»…]/.test(last)) break;
         }
+        const url = match.slice(0, end);
         if (/\/\/./.test(url)) links.add(url);
     }
     return [...links];
