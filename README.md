@@ -12,7 +12,7 @@ It is one static page served by a small Node.js server with **zero dependencies*
 
 ## How it works
 
-* **Frontend:** `public/index.html` + `public/script.js`, plain HTML/CSS and vanilla JavaScript. No framework, no build step.
+* **Frontend:** `public/index.html` + `public/script.js`, plain HTML/CSS and vanilla JavaScript. No framework, no build step. `manifest.json` and `icon.png` give it an icon on a phone's home screen.
 * **Backend:** `server.js`, Node.js standard library only.
   * **Text sync:** edits are POSTed to the server and pushed to every open page over Server-Sent Events. The text is saved to `data/clip.txt`, so it survives a restart.
   * **Files:** stored on disk in `data/uploads/`. Uploads stream to a temp file first and are linked into place only once complete, so an interrupted upload never shows up as a file, and an upload with a taken name becomes a numbered copy instead of replacing the old one (the `data/` folder needs a filesystem with hard links, so not FAT or exFAT). Every upload or delete tells all open pages to refresh their file list. Uploads are refused if they would leave less than 2 GB free on the disk, so the vault can't fill up the operating system's space.
@@ -29,7 +29,7 @@ node server.js                # serves on http://127.0.0.1:8080
 tailscale serve --bg 8080     # HTTPS on your tailnet: https://<machine>.<tailnet>.ts.net
 ```
 
-Then open the `ts.net` address from any device signed in to the same tailnet. All data lives in `data/` (gitignored), so back that folder up.
+Then open the `ts.net` address from any device signed in to the same tailnet (on a phone, "Add to Home Screen" gives it its own icon and window). All data lives in `data/` (gitignored), so back that folder up.
 
 ### Keep it running (Linux, systemd)
 

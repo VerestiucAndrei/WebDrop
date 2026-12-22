@@ -76,6 +76,7 @@ textArea.addEventListener('input', () => {
 
 // ---- Copy and links ----
 const copyButton = document.getElementById('copyButton');
+const copyStatus = document.getElementById('copyStatus');
 const linkList = document.getElementById('linkList');
 let copyLabelTimer;
 let shownLinks = '';
@@ -91,8 +92,12 @@ window.copyText = async function () {
         label = 'Copy failed'; // e.g. plain http, where navigator.clipboard doesn't exist
     }
     copyButton.textContent = label;
+    copyStatus.textContent = label;
     clearTimeout(copyLabelTimer);
-    copyLabelTimer = setTimeout(() => copyButton.textContent = 'Copy', 1500);
+    copyLabelTimer = setTimeout(() => {
+        copyButton.textContent = 'Copy';
+        copyStatus.textContent = '';
+    }, 1500);
 };
 
 // http(s) only, so a `javascript:` or `data:` URL in the text never becomes a link.
@@ -143,10 +148,13 @@ const connectionStatus = document.getElementById('connectionStatus');
 let stream;
 let reconnectTimer;
 
+// The indicator stays rendered (empty when all is well): screen readers often miss text that
+// appears together with its live region.
 function setDisconnected() {
+    // onerror repeats on every retry, and rewriting the same words would announce them again.
+    if (connectionStatus.classList.contains('disconnected')) return;
     connectionStatus.textContent = 'Reconnecting…';
     connectionStatus.classList.add('disconnected');
-    connectionStatus.hidden = false;
 }
 
 function scheduleReconnect() {
@@ -200,7 +208,6 @@ function connect() {
     });
     es.onopen = () => {
         if (es !== stream) return;
-        connectionStatus.hidden = true;
         connectionStatus.textContent = '';
         connectionStatus.classList.remove('disconnected');
         awaitingSnapshot = true;
@@ -237,82 +244,87 @@ window.deleteFile = function (fileName) {
         .catch((err) => alert("Error deleting: " + err.message));
 };
 
+const fileList = document.getElementById('fileList');
+let listRequest = 0;
+
+function listMessage(text) {
+    const item = document.createElement('li');
+    item.textContent = text;
+    return item;
+}
+
+function fileRow(file) {
+    const line = document.createElement('li');
+    line.className = 'file-row';
+
+    const fileUrl = '/api/files/' + encodeURIComponent(file.name);
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'file-name';
+    const meta = Number.isFinite(file.mtime)
+        ? `${formatSize(file.size)} · ${formatDate(file.mtime)}`
+        : formatSize(file.size);
+    const nameLink = document.createElement('a');
+    nameLink.href = fileUrl + '?inline=1';
+    nameLink.textContent = file.name;
+    // The server says which types it will show. Those open in a new tab, so this page
+    // (and any unsent text) stays put; the rest download without a blank tab.
+    if (file.inline) {
+        nameLink.target = '_blank';
+        nameLink.rel = 'noopener';
+    } else {
+        nameLink.download = file.name;
+    }
+    nameSpan.append(nameLink, ` — ${meta}`);
+
+    const buttonGroup = document.createElement('div');
+    buttonGroup.className = 'file-actions';
+
+    const downloadButton = document.createElement('button');
+    downloadButton.textContent = "Download";
+    // Out of context (a screen reader's list of buttons), "Download" alone names no file.
+    downloadButton.setAttribute('aria-label', `Download ${file.name}`);
+    downloadButton.onclick = () => {
+        // Anchor + download attr instead of window.open('_blank') so no blank
+        // tab flashes; server sends Content-Disposition: attachment.
+        const a = document.createElement('a');
+        a.href = fileUrl;
+        a.download = file.name;
+        a.click();
+    };
+
+    const deleteButton = document.createElement('button');
+    deleteButton.textContent = "Delete";
+    deleteButton.className = 'danger';
+    deleteButton.setAttribute('aria-label', `Delete ${file.name}`);
+    deleteButton.onclick = () => window.deleteFile(file.name);
+
+    buttonGroup.appendChild(downloadButton);
+    buttonGroup.appendChild(deleteButton);
+
+    line.appendChild(nameSpan);
+    line.appendChild(buttonGroup);
+    return line;
+}
+
+// The old rows stay until the new ones are here, so the page neither flickers nor jumps.
 window.loadFiles = function () {
-    const fileListContainer = document.getElementById('fileList');
-
-    const loadingMessage = document.createElement('li');
-    loadingMessage.textContent = "Loading files";
-    fileListContainer.replaceChildren(loadingMessage);
-
+    const request = ++listRequest;
     fetch('/api/files').then((res) => res.json()).then((data) => {
-        fileListContainer.removeChild(loadingMessage);
+        if (request !== listRequest) return; // a later request's answer is the current one
 
         // Update usage bar from the same response (no separate counter).
         updateUsage(data.totalBytes, data.maxBytes);
-
-        if (data.files.length === 0) {
-            const emptyMessage = document.createElement('li');
-            emptyMessage.textContent = "No files uploaded";
-            fileListContainer.appendChild(emptyMessage);
-            return;
-        }
-
-        data.files.forEach((file) => {
-            const line = document.createElement('li');
-            line.className = 'file-row';
-
-            const fileUrl = '/api/files/' + encodeURIComponent(file.name);
-
-            const nameSpan = document.createElement('span');
-            nameSpan.className = 'file-name';
-            const meta = Number.isFinite(file.mtime)
-                ? `${formatSize(file.size)} · ${formatDate(file.mtime)}`
-                : formatSize(file.size);
-            const nameLink = document.createElement('a');
-            nameLink.href = fileUrl + '?inline=1';
-            nameLink.textContent = file.name;
-            // The server says which types it will show. Those open in a new tab, so this page
-            // (and any unsent text) stays put; the rest download without a blank tab.
-            if (file.inline) {
-                nameLink.target = '_blank';
-                nameLink.rel = 'noopener';
-            } else {
-                nameLink.download = file.name;
-            }
-            nameSpan.append(nameLink, ` — ${meta}`);
-
-            const buttonGroup = document.createElement('div');
-            buttonGroup.className = 'file-actions';
-
-            const downloadButton = document.createElement('button');
-            downloadButton.textContent = "Download";
-            downloadButton.onclick = () => {
-                // Anchor + download attr instead of window.open('_blank') so no blank
-                // tab flashes; server sends Content-Disposition: attachment.
-                const a = document.createElement('a');
-                a.href = fileUrl;
-                a.download = file.name;
-                a.click();
-            };
-
-            const deleteButton = document.createElement('button');
-            deleteButton.textContent = "Delete";
-            deleteButton.onclick = () => window.deleteFile(file.name);
-
-            buttonGroup.appendChild(downloadButton);
-            buttonGroup.appendChild(deleteButton);
-
-            line.appendChild(nameSpan);
-            line.appendChild(buttonGroup);
-            fileListContainer.appendChild(line);
-        });
+        fileList.replaceChildren(...(data.files.length ? data.files.map(fileRow) : [listMessage("No files uploaded")]));
     }).catch((err) => {
-        loadingMessage.textContent = "Error loading files: " + err.message;
+        if (request !== listRequest) return;
+        fileList.replaceChildren(listMessage("Error loading files: " + err.message), ...fileList.querySelectorAll('.file-row'));
     });
 };
 
 // ---- Uploads ----
 const statusText = document.getElementById('status');
+const statusPercent = document.getElementById('statusPercent');
 const filePicker = document.getElementById('filePicker');
 const uploadQueue = []; // the files of the current run, kept until its last one is done
 let uploading = false;
@@ -366,7 +378,10 @@ async function uploadFiles(files) {
     for (let i = 0; i < uploadQueue.length; i++) {
         const file = uploadQueue[i];
         const showProgress = (percent) => {
-            statusText.textContent = `${i + 1} of ${uploadQueue.length}: ${file.name}, ${percent}%`;
+            const text = `${i + 1} of ${uploadQueue.length}: ${file.name}`;
+            // Screen readers announce every write to this text, so write it only when it changes.
+            if (statusText.textContent !== text) statusText.textContent = text;
+            statusPercent.textContent = `, ${percent}%`;
         };
         showProgress(0);
         try {
@@ -377,6 +392,7 @@ async function uploadFiles(files) {
         }
     }
     // Status line only: a blocking alert() would also pause the SSE handler.
+    statusPercent.textContent = '';
     statusText.textContent = failed.length
         ? `Uploaded ${uploadQueue.length - failed.length} of ${uploadQueue.length}. Failed: ${failed.join(', ')}`
         : 'Upload complete';
