@@ -81,6 +81,32 @@
         #connectionStatus[hidden] {
             display: none;
         }
+
+        /* Wraps, so the buttons drop below a name that leaves no room for them. */
+        .file-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 2px 10px; /* wrapped buttons must sit clearly closer to their own name than the next */
+            padding-top: 10px; /* not margin: the first row's would collapse into the list's */
+        }
+
+        /* Lets a name without spaces break instead of widening the page. */
+        .file-name {
+            min-width: 0;
+            overflow-wrap: anywhere;
+        }
+
+        .file-actions {
+            display: flex;
+            gap: 10px;
+            margin-left: auto;
+        }
+
+        /* Rows space themselves: a margin here would push wrapped buttons toward the next name. */
+        .file-actions button {
+            margin-top: 0;
+        }
     </style>
 </head>
 
@@ -120,7 +146,7 @@
         <ul id="fileList" style="list-style-type: none; padding: 0;"></ul>
     </div>
 
-    <script type="module" src="script.js?v10"></script>
+    <script type="module" src="script.js?v11"></script>
 </body>
 
 </html>
