@@ -2,7 +2,7 @@
 
 [![Self-test](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml/badge.svg)](https://github.com/VerestiucAndrei/WebDrop/actions/workflows/selftest.yml)
 
-A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload, download and delete files from any of them, using whatever disk space the host has. Tapping a file name opens PDFs, plain text and common photo, audio and video formats in the browser, where the browser can display them. A Copy button takes the whole text, and any `http(s)` links in it are listed under the box, ready to tap.
+A personal, self-hosted cloud clipboard and file vault. A shared text box syncs live between all your devices, and a file vault lets you upload (choose, drop or paste several files at once), download and delete files from any of them, using whatever disk space the host has. Tapping a file name opens PDFs, plain text and common photo, audio and video formats in the browser, where the browser can display them. A Copy button takes the whole text, and any `http(s)` links in it are listed under the box, ready to tap.
 
 It is one static page served by a small Node.js server with **zero dependencies**, reached privately over a [Tailscale](https://tailscale.com/) tailnet.
 
