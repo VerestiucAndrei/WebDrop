@@ -74,39 +74,90 @@ textArea.addEventListener('input', () => {
     scheduleSave(200);
 });
 
+const connectionStatus = document.getElementById('connectionStatus');
+let stream;
+let reconnectTimer;
+
+function setDisconnected() {
+    connectionStatus.textContent = 'Reconnecting…';
+    connectionStatus.classList.add('disconnected');
+    connectionStatus.hidden = false;
+}
+
+function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+    }, 3000);
+}
+
 // Receive remote edits (and the initial value) via Server-Sent Events.
 // clientId rides in the query string, not a header: EventSource can't set headers,
 // so this is the only way the server can skip echoing our own edits back to us.
-const stream = new EventSource('/api/clip/stream?clientId=' + clientId);
-stream.onmessage = (e) => {
-    endSnapshotWait();
-    const incoming = JSON.parse(e.data);
-    if (textArea.value === incoming) return;
-    if (version !== savedVersion) {
-        // Refused. Counting it as a change makes a POST already in flight send again,
-        // in case the server took this write after ours.
-        version++;
-        return;
-    }
-    const { selectionStart, selectionEnd } = textArea;
-    textArea.value = incoming;
-    // ponytail: naive caret restore — clamps to new length, doesn't re-map offsets
-    // across the edit. Fine for a personal 2-device tool; diff-remap if it annoys.
-    textArea.setSelectionRange(
-        Math.min(selectionStart, incoming.length),
-        Math.min(selectionEnd, incoming.length)
-    );
-};
-// The file list refreshes only from the server: on every upload/delete (from any
-// device, including the iOS Shortcut) and on every (re)connect, which also covers
-// iOS resuming a suspended tab and any events missed while disconnected.
-stream.addEventListener('files', () => loadFiles());
-stream.onopen = () => {
-    awaitingSnapshot = true;
-    loadFiles();
-    save(); // the server is reachable again, so don't wait for the retry timer
-};
-stream.onerror = endSnapshotWait; // a dropped connection's first message can't arrive
+// EventSource stops retrying permanently (readyState === CLOSED) on non-200 replies
+// such as a proxy's 502 during a server restart, so recreate it until the server is back.
+function connect() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    stream?.close();
+
+    const es = new EventSource('/api/clip/stream?clientId=' + clientId);
+    stream = es;
+
+    es.onmessage = (e) => {
+        if (es !== stream) return;
+        endSnapshotWait();
+        const incoming = JSON.parse(e.data);
+        if (textArea.value === incoming) return;
+        if (version !== savedVersion) {
+            // Refused. Counting it as a change makes a POST already in flight send again,
+            // in case the server took this write after ours.
+            version++;
+            return;
+        }
+        const { selectionStart, selectionEnd } = textArea;
+        textArea.value = incoming;
+        // ponytail: naive caret restore — clamps to new length, doesn't re-map offsets
+        // across the edit. Fine for a personal 2-device tool; diff-remap if it annoys.
+        textArea.setSelectionRange(
+            Math.min(selectionStart, incoming.length),
+            Math.min(selectionEnd, incoming.length)
+        );
+    };
+    // The file list refreshes only from the server: on every upload/delete (from any
+    // device, including the iOS Shortcut) and on every (re)connect, which also covers
+    // iOS resuming a suspended tab and any events missed while disconnected.
+    es.addEventListener('files', () => {
+        if (es !== stream) return;
+        loadFiles();
+    });
+    es.onopen = () => {
+        if (es !== stream) return;
+        connectionStatus.hidden = true;
+        connectionStatus.textContent = '';
+        connectionStatus.classList.remove('disconnected');
+        awaitingSnapshot = true;
+        loadFiles();
+        save(); // the server is reachable again, so don't wait for the retry timer
+    };
+    es.onerror = () => {
+        if (es !== stream) return;
+        endSnapshotWait(); // a dropped connection's first message can't arrive
+        setDisconnected();
+        if (es.readyState === EventSource.CLOSED) scheduleReconnect();
+    };
+}
+
+// Don't wait out a background-throttled timer when returning to the tab or regaining network.
+window.addEventListener('online', () => {
+    if (stream?.readyState === EventSource.CLOSED) connect();
+});
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && stream?.readyState === EventSource.CLOSED) connect();
+});
+
+connect();
 
 // ---- Files ----
 window.deleteFile = function (fileName) {
