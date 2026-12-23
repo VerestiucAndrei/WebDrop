@@ -1,7 +1,8 @@
 // WebDrop frontend — talks to the self-hosted server over fetch + SSE (no auth; access is the tailnet).
 
-// Unique per-browser id so the server can skip echoing our own text edits back.
-const clientId = crypto.randomUUID();
+// Names this page's sends, and lets the server skip echoing its text edits back to it. A page
+// that sends on what a closed one left takes over that one's id.
+let clientId = crypto.randomUUID();
 
 window.refreshApp = function () {
     const btn = document.getElementById('refreshButton');
@@ -17,6 +18,114 @@ window.refreshApp = function () {
 };
 
 const textArea = document.getElementById('clip');
+
+// ---- Unsent text, kept on the device ----
+// Until the server confirms it, the text is also stored, one entry per page, with the client id
+// and edit number it is sent with. A page opened later sends on what a closed one left, under
+// the same id and number, so the server ignores what it already has.
+const UNSENT = 'unsent:'; // + client id
+let unstored = false; // the box holds text that storage would not take
+
+// Storage can be full or blocked. Neither may get in the way of typing or sending.
+function keepText() {
+    try {
+        // ponytail: rewrites the whole text on every keystroke; fine up to the few MB that fit.
+        localStorage.setItem(UNSENT + clientId, JSON.stringify({ seq: version, at: Date.now(), text: textArea.value }));
+        unstored = false;
+    } catch {
+        unstored = true;
+        dropText(clientId); // an older copy must not come back in place of what's in the box now
+    }
+}
+
+function dropText(id) {
+    try { localStorage.removeItem(UNSENT + id); } catch {}
+}
+
+// A page holds the lock named by its id for as long as it is open, so an id whose lock can be
+// had has no page left to send its text.
+const releases = [];
+let departures = 0; // times the page was left; that voids what it was granted before
+
+// A signal that aborts after `ms`. Safari < 16 has no AbortSignal.timeout().
+function giveUpAfter(ms) {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), ms);
+    return abort.signal;
+}
+
+function lockId(id, departure, options) {
+    return new Promise((resolve) => {
+        navigator.locks.request('webdrop-' + id, options, (lock) => {
+            // A grant that comes after the page was left is not kept: nothing would release it.
+            const keep = !!lock && departure === departures;
+            resolve(keep);
+            return keep && new Promise((release) => releases.push(release));
+        }).catch(() => resolve(false));
+    });
+}
+
+// Asks for a free lock without a timer: a busy page's timer can run out before it hears of
+// the grant. The wait is for a page that is just going away.
+async function claim(id) {
+    const departure = departures;
+    return await lockId(id, departure, { ifAvailable: true })
+        || lockId(id, departure, { signal: giveUpAfter(500) });
+}
+claim(clientId);
+
+// A page that is left lets go at once, also if the browser keeps it for Back: engines differ
+// on what happens to a kept page's locks.
+window.addEventListener('pagehide', () => {
+    departures++;
+    releases.splice(0).forEach((release) => release());
+});
+
+// Takes over the newest text a closed page left. Older ones of closed pages are deleted: the
+// newer text replaces the shared one anyway. Open pages' texts are theirs to send.
+async function takeUnsent(departure) {
+    // Left while waiting for its turn: claim nothing, or the restore `pageshow` started couldn't.
+    if (departure !== departures) return;
+    const ids = Object.keys(localStorage)
+        .filter((key) => key.startsWith(UNSENT))
+        .map((key) => key.slice(UNSENT.length));
+    const closed = await Promise.all(ids.map((id) => claim(id)));
+    if (departure !== departures) return; // left meanwhile: `pageshow` starts this again
+    // Read only now: until its page is gone, a stored text may still change or be confirmed.
+    const [newest, ...older] = ids.filter((_, i) => closed[i])
+        .map((id) => ({ id, ...JSON.parse(localStorage.getItem(UNSENT + id)) }))
+        .filter((left) => left.seq) // none if it was confirmed meanwhile
+        .sort((a, b) => b.at - a.at);
+    older.forEach(({ id }) => dropText(id));
+    return newest;
+}
+
+// Puts that text back in the box, without waiting for the server, to be sent like any edit.
+async function restore() {
+    const departure = departures;
+    textArea.readOnly = true; // or what is typed meanwhile would be lost to the restored text
+    // Chromium grants a prerendered page no locks until it is shown: the wait below would run out.
+    if (document.prerendering) {
+        await new Promise((shown) => document.addEventListener('prerenderingchange', shown, { once: true }));
+    }
+    try {
+        // One page at a time: two opening together could each take one of two leftovers, and
+        // send the older one last.
+        const left = await navigator.locks.request('webdrop-restore', { signal: giveUpAfter(3000) },
+            () => takeUnsent(departure));
+        if (left && departure === departures) {
+            clientId = left.id;
+            version = left.seq;
+            savedVersion = version - 1;
+            textArea.value = left.text;
+            showLinks();
+        }
+    } catch {
+        // Storage or locks are blocked: nothing can be restored.
+    }
+    // If the page was left meanwhile, the restore `pageshow` started unlocks the box.
+    if (departure === departures) textArea.readOnly = false;
+}
 
 // ---- Text sync ----
 // The box holds unsent text while `version` is ahead of `savedVersion`. Until the server
@@ -55,41 +164,63 @@ function showRemote() {
     showLinks(); // assigning .value fires no input event
 }
 
-// One POST at a time: parallel ones could arrive in the wrong order.
-async function save() {
-    if (saving || version === savedVersion) return;
-    saving = true;
-    clearTimeout(saveTimer); // this send covers whatever that timer was for
+// POSTs the box as it is now. Sends may overlap: the server applies a page's edit numbers only
+// upwards, so an older one arriving late changes nothing.
+async function send(leaving) {
+    const sender = clientId;
     const sentVersion = version;
-    let ok = false;
+    const text = textArea.value;
     try {
         const res = await fetch('/api/clip', {
             method: 'POST',
             // A retry carries the same number, so if only the reply was lost the server
             // won't apply the text a second time, over other devices' later edits.
-            headers: { 'X-Client-Id': clientId, 'X-Clip-Seq': sentVersion },
-            body: textArea.value,
+            headers: { 'X-Client-Id': sender, 'X-Clip-Seq': sentVersion },
+            body: text,
+            // Lets the request outlive the page. Browsers refuse that for more than 64 KiB;
+            // longer text is left to the stored copy if the page does go.
+            keepalive: leaving && new Blob([text]).size <= 65536,
             // A stalled mobile connection would otherwise block every later save. The extra
             // time per character lets a big paste finish on a slow link. `?.` because
             // Safari < 16 has no timeout(), and throwing here would mean never sending.
-            signal: AbortSignal.timeout?.(30000 + Math.ceil(textArea.value.length / 10)),
+            signal: AbortSignal.timeout?.(30000 + Math.ceil(text.length / 10)),
         });
-        ok = res.ok;
-        if (ok) {
-            savedVersion = sentVersion;
-            shownRev = Math.max(shownRev, Number(res.headers.get('X-Clip-Rev')));
-        }
+        if (!res.ok) return false;
+        if (sender !== clientId) return true; // the page has started over since (see `pageshow`)
+        savedVersion = Math.max(savedVersion, sentVersion);
+        shownRev = Math.max(shownRev, Number(res.headers.get('X-Clip-Rev')));
+        if (savedVersion === version) dropText(clientId);
+        return true;
     } catch {
-        // Unreachable or timed out; retried below.
+        return false; // unreachable or timed out
     }
+}
+
+// One POST at a time, retried until it gets through.
+async function save() {
+    if (saving || version === savedVersion) return;
+    saving = true;
+    clearTimeout(saveTimer); // this send covers whatever that timer was for
+    const ok = await send();
     saving = false;
     if (version !== savedVersion) scheduleSave(ok ? 200 : 2000);
     else showRemote();
 }
 
+// The page is being hidden or closed, so send at once, even beside a send already under way.
+function flush() {
+    if (version !== savedVersion) send(true).then(showRemote);
+}
+// A hidden tab may be dropped without another event; pagehide covers closing and reloading.
+window.addEventListener('pagehide', flush);
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flush();
+});
+
 // Debounced so we POST once typing pauses, not per keystroke.
 textArea.addEventListener('input', () => {
     version++;
+    keepText();
     scheduleSave(200);
 });
 
@@ -231,7 +362,19 @@ document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && stream?.readyState === EventSource.CLOSED) connect();
 });
 
-connect();
+restore().then(connect); // connect() sends what was restored
+
+// Back from the back/forward cache, where it held no lock, another page may have taken over
+// this one's id and text. So it starts over as a new page does, without needing the server.
+window.addEventListener('pageshow', (e) => {
+    if (!e.persisted) return;
+    // Text that was never stored can't have been taken over: carry on with it.
+    if (unstored) return void claim(clientId);
+    clientId = crypto.randomUUID();
+    claim(clientId);
+    version = savedVersion = 0;
+    restore().then(connect);
+});
 
 // ---- Files ----
 // Isolate a file name's text direction so an RTL name can't pull adjacent size, percentage,
