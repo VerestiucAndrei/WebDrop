@@ -17,7 +17,7 @@ const SELFTEST = process.argv.includes('--selftest');
 const DATA = SELFTEST ? fs.mkdtempSync(path.join(os.tmpdir(), 'webdrop-selftest-')) : path.join(__dirname, 'data');
 const UPLOADS = path.join(DATA, 'uploads');
 const CLIP_FILE = path.join(DATA, 'clip.txt');
-const APPLIED_FILE = path.join(DATA, 'clip-applied.json');
+const STATE_FILE = path.join(DATA, 'clip-state.json'); // { rev, applied }, see below
 // ponytail: each page load that edits takes one entry. A resend is recognised until this many
 // other page loads have edited since; raise it if that ever happens between two retries.
 const APPLIED_MAX = 1000;
@@ -37,11 +37,13 @@ const sseClients = new Set(); // { res, id }
 
 function loadClip() {
     clipText = fs.existsSync(CLIP_FILE) ? fs.readFileSync(CLIP_FILE, 'utf8') : '';
-    // The clock, not a count from zero: pages left open across a restart must still see
-    // newer text as newer.
+    // Pages left open across a restart must still see newer text as newer, so numbering goes
+    // on from the clock, or from the saved revision if the clock has been set back since.
     clipRev = Date.now();
     try {
-        applied = new Map(JSON.parse(fs.readFileSync(APPLIED_FILE, 'utf8')));
+        const state = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+        applied = new Map(state.applied);
+        clipRev = Math.max(clipRev, state.rev + 1 || 0);
     } catch {
         applied = new Map(); // not written yet; a damaged one only costs the resend check
     }
@@ -69,7 +71,7 @@ function applyClip(text, clientId, seq) {
     // after a restart the resend of a lost text would be refused.
     try {
         fs.writeFileSync(CLIP_FILE, clipText);
-        fs.writeFileSync(APPLIED_FILE, JSON.stringify([...applied]));
+        fs.writeFileSync(STATE_FILE, JSON.stringify({ rev: clipRev, applied: [...applied] }));
     } catch (err) {
         console.error('Failed to save the text:', err.message);
     }
@@ -893,8 +895,24 @@ function selftest() {
                 resentAfter.rev === beforeRestart.rev && (await clip()) === 'B before the restart',
                 'a resend is still recognised after a restart',
             );
-            fs.writeFileSync(APPLIED_FILE, 'not json');
-            check((await restart()).text === 'B before the restart', 'a damaged list of applied edits does not stop the start');
+            clipRev = Date.now() + 1e9;
+            const ahead = await send('A', 4, 'saved while the clock was ahead');
+            check((await restart()).rev > ahead.rev, 'numbering does not go back when the clock does');
+            fs.writeFileSync(STATE_FILE, 'not json');
+            check(
+                (await restart()).text === 'saved while the clock was ahead',
+                'a damaged state file does not stop the start',
+            );
+
+            // the list is bounded, and it is the longest idle page that drops off
+            for (let i = 0; i < APPLIED_MAX; i++) applied.set(`idle-${i}`, [1, 1]);
+            await send('newest', 1, 'from the newest page');
+            await send('B', 5, 'B on top');
+            await send('newest', 1, 'from the newest page');
+            check(
+                applied.size === APPLIED_MAX && !applied.has('idle-0') && (await clip()) === 'B on top',
+                'a full list of applied edits drops the longest idle page, not the newest',
+            );
 
             // a file deleted between readdir and stat must be skipped (200), not 500 or crash
             await fetch(`${base}/api/files/vanish.txt`, { method: 'PUT', body: 'bye' });
