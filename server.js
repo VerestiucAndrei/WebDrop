@@ -245,6 +245,7 @@ function sendFile(req, res, filePath, name) {
 }
 
 function serveStatic(req, res) {
+    if (res.destroyed) return;
     let urlPath;
     try {
         urlPath = decodeURIComponent(req.url.split('?')[0]);
@@ -261,22 +262,46 @@ function serveStatic(req, res) {
         sendText(res, 403, 'Forbidden');
         return;
     }
-    fs.stat(filePath, (err, stat) => {
-        if (res.destroyed) return;
-        if (err || !stat.isFile()) {
+    let fd;
+    try {
+        fd = fs.openSync(filePath, 'r');
+    } catch {
+        sendText(res, 404, 'Not found');
+        return;
+    }
+    const closeFd = () => {
+        if (fd !== null) {
+            const toClose = fd;
+            fd = null;
+            fs.closeSync(toClose);
+        }
+    };
+    try {
+        // Take Content-Length and bytes from the same descriptor so a file replaced mid-request
+        // (e.g. during a deploy pull) can never mismatch its header length.
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) {
+            closeFd();
             sendText(res, 404, 'Not found');
             return;
         }
-        res.writeHead(200, {
+        const headers = {
             'Content-Type': CONTENT_TYPES[path.extname(filePath)] || 'application/octet-stream',
             'Content-Length': stat.size,
-        });
+        };
         if (req.method === 'HEAD') {
-            res.end();
+            closeFd();
+            if (!res.destroyed) res.writeHead(200, headers).end();
             return;
         }
-        stream.pipeline(fs.createReadStream(filePath), res, () => {});
-    });
+        res.writeHead(200, headers);
+        const rs = fs.createReadStream(filePath, { fd });
+        fd = null;
+        stream.pipeline(rs, res, () => {});
+    } catch (err) {
+        closeFd();
+        throw err;
+    }
 }
 
 async function handle(req, res) {
@@ -1245,6 +1270,15 @@ function selftest() {
                 const headClosed = [];
                 let readOrStreamed = false;
                 let destroyOnOpen = null;
+                const headCases = [
+                    ['/api/files/head-photo.jpg'],
+                    ['/api/files/head-photo.jpg?inline=1'],
+                    ['/api/files/head-photo.jpg', { Range: 'bytes=0-3' }],
+                    ['/api/files/head-photo.jpg', { 'If-None-Match': headEtag }],
+                    ['/api/files/head-photo.jpg', { 'If-Match': '"stale"' }],
+                    ['/'],
+                ];
+                const disconnectPaths = ['/api/files/head-photo.jpg', '/'];
                 fs.openSync = (...args) => {
                     const fd = origOpen(...args);
                     headOpened.push(fd);
@@ -1260,40 +1294,41 @@ function selftest() {
                 fs.read = (...args) => { readOrStreamed = true; return origRead(...args); };
                 fs.readSync = (...args) => { readOrStreamed = true; return origReadSync(...args); };
                 try {
-                    await rawRequest('HEAD', '/api/files/head-photo.jpg');
-                    await rawRequest('HEAD', '/api/files/head-photo.jpg?inline=1');
-                    await rawRequest('HEAD', '/api/files/head-photo.jpg', { Range: 'bytes=0-3' });
-                    await rawRequest('HEAD', '/api/files/head-photo.jpg', { 'If-None-Match': headEtag });
-                    await rawRequest('HEAD', '/api/files/head-photo.jpg', { 'If-Match': '"stale"' });
-                    await rawRequest('HEAD', '/');
+                    for (const [reqPath, reqHeaders] of headCases) {
+                        await rawRequest('HEAD', reqPath, reqHeaders);
+                    }
 
-                    // simulate a disconnect right after openSync returns the fd
-                    await new Promise((resolve) => {
-                        let settled = false;
-                        let sock = null;
-                        const done = () => {
-                            if (settled) return;
-                            settled = true;
-                            clearTimeout(timer);
-                            if (sock && !sock.destroyed) sock.destroy();
-                            resolve();
-                        };
-                        const timer = setTimeout(done, 2000);
-                        server.prependOnceListener('request', (req, res) => {
-                            destroyOnOpen = res;
-                            res.once('close', done);
+                    // simulate a disconnect right after openSync returns the fd (for both files and static)
+                    for (const reqPath of disconnectPaths) {
+                        await new Promise((resolve) => {
+                            let settled = false;
+                            let sock = null;
+                            const done = () => {
+                                if (settled) return;
+                                settled = true;
+                                clearTimeout(timer);
+                                if (sock && !sock.destroyed) sock.destroy();
+                                resolve();
+                            };
+                            const timer = setTimeout(done, 2000);
+                            server.prependOnceListener('request', (req, res) => {
+                                destroyOnOpen = res;
+                                res.once('close', done);
+                            });
+                            sock = net.connect(server.address().port, HOST, () => {
+                                sock.write(`HEAD ${reqPath} HTTP/1.1\r\nHost: ${HOST}\r\n\r\n`);
+                            });
+                            sock.on('error', () => {});
+                            sock.on('close', done);
                         });
-                        sock = net.connect(server.address().port, HOST, () => {
-                            sock.write(`HEAD /api/files/head-photo.jpg HTTP/1.1\r\nHost: ${HOST}\r\n\r\n`);
-                        });
-                        sock.on('error', () => {});
-                        sock.on('close', done);
-                    });
+                    }
                 } finally {
                     Object.assign(fs, { openSync: origOpen, closeSync: origClose, createReadStream: origStream, read: origRead, readSync: origReadSync });
                 }
                 check(
-                    headOpened.length === 6 && headOpened.join() === headClosed.join() && !readOrStreamed,
+                    headOpened.length === headCases.length + disconnectPaths.length
+                        && headOpened.join() === headClosed.join()
+                        && !readOrStreamed,
                     'HEAD closes every file descriptor without reading bytes, including on client disconnect',
                 );
             }
