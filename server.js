@@ -101,6 +101,15 @@ const INLINE_TYPES = {
 };
 const inlineType = (name) => INLINE_TYPES[path.extname(name).toLowerCase()];
 
+const MAX_NAME_BYTES = 255;
+const GRAPHEMES = new Intl.Segmenter('und', { granularity: 'grapheme' });
+
+function isSafeName(name) {
+    if (name.includes('/') || name.includes('\\') || name.includes('\0')) return false;
+    if (name !== path.basename(name) || name === '' || name === '.' || name === '..') return false;
+    return true;
+}
+
 // Reject anything that could escape UPLOADS (path traversal is a trust boundary).
 function safeName(raw) {
     let name;
@@ -109,23 +118,44 @@ function safeName(raw) {
     } catch {
         return null;
     }
-    if (name.includes('/') || name.includes('\\') || name.includes('\0')) return null;
-    if (name !== path.basename(name) || name === '' || name === '.' || name === '..') return null;
-    return name;
+    return isSafeName(name) ? name : null;
 }
 
-// The name for the n-th copy: `image.jpg` → `image (1).jpg`. The stem is cut down as far
-// as needed to keep the result within the filesystem's 255-byte limit on names.
+function* graphemes(str) {
+    for (const { segment } of GRAPHEMES.segment(str)) yield segment;
+}
+
+// Prefix of `units` whose UTF-8 encoding fits in `maxBytes`.
+function fitBytes(units, maxBytes) {
+    let out = '';
+    let bytes = 0;
+    for (const unit of units) {
+        const len = Buffer.byteLength(unit);
+        if (bytes + len > maxBytes) break;
+        out += unit;
+        bytes += len;
+    }
+    return out;
+}
+
+// The name for the n-th copy: `image.jpg` → `image (1).jpg`, and for n === 0 the name
+// itself shortened only when it exceeds the filesystem's 255-byte limit on names.
 function numberedName(name, n) {
-    if (n === 0) return name;
+    if (n === 0 && Buffer.byteLength(name) <= MAX_NAME_BYTES) return name;
     let ext = path.extname(name);
     // A very long "extension" is a dot inside a title; keeping it whole could leave no
-    // room for the number.
+    // room for the stem or number.
     if (Buffer.byteLength(ext) > 32) ext = '';
-    const suffix = ` (${n})${ext}`;
-    const stem = Array.from(name.slice(0, name.length - ext.length)); // whole code points
-    while (stem.length && Buffer.byteLength(stem.join('') + suffix) > 255) stem.pop();
-    return stem.join('') + suffix;
+    const suffix = n === 0 ? ext : ` (${n})${ext}`;
+    const budget = MAX_NAME_BYTES - Buffer.byteLength(suffix);
+    const stemStr = name.slice(0, name.length - ext.length);
+    let stem = fitBytes(graphemes(stemStr), budget);
+    // A single giant grapheme (e.g. hundreds of combining marks) can leave the stem empty
+    // or turn `..a<marks>` into `..`; fall back to whole code points so the result stays safe.
+    if ((stem === '' && stemStr !== '' && budget >= 4) || !isSafeName(stem + suffix)) {
+        stem = fitBytes(stemStr, budget);
+    }
+    return stem + suffix;
 }
 
 // Space uploads may still use: the disk's free space minus the OS reserve.
@@ -600,6 +630,128 @@ function selftest() {
             check(
                 dottedDup.status === 204 && (await get(dotted.slice(0, 251) + ' (1)')) === 'new',
                 'long duplicate name with an early dot is shortened to fit',
+            );
+
+            // names already within 255 bytes are stored unchanged
+            const exactAscii = 'b'.repeat(251) + '.txt';
+            const exactUtf8 = 'é'.repeat(125) + 'a.txt'; // 255 bytes, 130 chars
+            const rExactAscii = await put(exactAscii, 'exact-ascii');
+            const rExactUtf8 = await put(exactUtf8, 'exact-utf8');
+            check(
+                rExactAscii.status === 204 && (await rExactAscii.text()) === ''
+                    && rExactUtf8.status === 204 && (await rExactUtf8.text()) === ''
+                    && (await get(exactAscii)) === 'exact-ascii'
+                    && (await get(exactUtf8)) === 'exact-utf8',
+                'names at the 255-byte limit are stored unchanged',
+            );
+
+            // names over 255 bytes are shortened to fit while keeping the extension and empty 204
+            const overAscii = 'x'.repeat(300) + '.txt';
+            const overAsciiShort = 'x'.repeat(251) + '.txt';
+            const rOverAscii = await put(overAscii, 'over-ascii');
+            check(
+                rOverAscii.status === 204 && (await rOverAscii.text()) === ''
+                    && Buffer.byteLength(overAsciiShort) === 255
+                    && (await get(overAsciiShort)) === 'over-ascii'
+                    && (await fetch(`${base}/api/files/${encodeURIComponent(overAscii)}`)).status === 404
+                    && (await fetch(`${base}/api/files/${encodeURIComponent(overAscii)}`, { method: 'DELETE' })).status === 404
+                    && (await get(overAsciiShort)) === 'over-ascii',
+                'overlong ASCII name is shortened with extension intact and empty 204',
+            );
+
+            // multi-byte UTF-8 names over 255 bytes (even when < 255 JS chars) never cut a character in half
+            const multibyteCases = [
+                ['NFC accented', 'ê'.repeat(130) + '.txt', 'ê'.repeat(125) + '.txt'],
+                ['NFD accented', 'e\u0301'.repeat(90) + '.txt', 'e\u0301'.repeat(83) + '.txt'],
+                ['emoji', '📷'.repeat(70) + '.jpg', '📷'.repeat(62) + '.jpg'],
+                ['flag emoji', 'aaaa' + '🇷🇴'.repeat(40) + '.png', 'aaaa' + '🇷🇴'.repeat(30) + '.png'],
+                ['ZWJ emoji', 'xx' + '👨‍👩‍👧‍👦'.repeat(12) + '.png', 'xx' + '👨‍👩‍👧‍👦'.repeat(9) + '.png'],
+                ['Hebrew', 'ש'.repeat(130) + '.pdf', 'ש'.repeat(125) + '.pdf'],
+                ['Hebrew with niqqud', 'שָׁ'.repeat(50) + '.txt', 'שָׁ'.repeat(41) + '.txt'],
+            ];
+            for (const [label, uploaded, expected] of multibyteCases) {
+                const res = await put(uploaded, label);
+                const dlRes = await fetch(`${base}/api/files/${encodeURIComponent(expected)}`);
+                const dlName = decodeURIComponent((dlRes.headers.get('content-disposition') || '').split("''")[1] || '');
+                check(
+                    res.status === 204 && (await res.text()) === ''
+                        && Buffer.byteLength(expected) <= 255
+                        && !expected.includes('\uFFFD')
+                        && dlRes.status === 200 && (await dlRes.text()) === label && dlName === expected,
+                    `overlong ${label} name shortens on whole character boundaries`,
+                );
+            }
+
+            // two different long names that shorten to the same name both survive (sequential and simultaneous)
+            const rCol1 = await put('c'.repeat(260) + 'A.txt', 'first');
+            const rCol2 = await put('c'.repeat(260) + 'B.txt', 'second');
+            const rCol3 = await put('c'.repeat(260) + 'C.txt', 'third');
+            check(
+                rCol1.status === 204 && rCol2.status === 204 && rCol3.status === 204
+                    && (await get('c'.repeat(251) + '.txt')) === 'first'
+                    && (await get('c'.repeat(247) + ' (1).txt')) === 'second'
+                    && (await get('c'.repeat(247) + ' (2).txt')) === 'third',
+                'distinct overlong names that shorten alike are numbered without overwriting',
+            );
+            await Promise.all([
+                put('d'.repeat(260) + '1.txt', 'sim1'),
+                put('d'.repeat(260) + '2.txt', 'sim2'),
+            ]);
+            const simCol = await Promise.all([
+                get('d'.repeat(251) + '.txt'),
+                get('d'.repeat(247) + ' (1).txt'),
+            ]);
+            check(
+                simCol.sort().join(',') === 'sim1,sim2',
+                'simultaneous colliding overlong uploads both survive',
+            );
+
+            // names with a very long "extension" (over 32 bytes, or over 255 bytes) still shorten and deduplicate
+            const longExt1 = 'title.' + 'y'.repeat(300);
+            const longExt2 = 'title.' + 'y'.repeat(300) + '2';
+            const longUtf8Ext = 'z'.repeat(240) + '.' + 'é'.repeat(20); // 41-byte ext (> 32)
+            const maxKeptExt = 'k'.repeat(250) + '.' + 'e'.repeat(31); // 32-byte ext (kept)
+            check(
+                (await put(longExt1, 'le1')).status === 204
+                    && (await put(longExt2, 'le2')).status === 204
+                    && (await get('title.' + 'y'.repeat(249))) === 'le1'
+                    && (await get('title.' + 'y'.repeat(245) + ' (1)')) === 'le2'
+                    && (await put(longUtf8Ext, 'lue')).status === 204
+                    && (await get('z'.repeat(240) + '.' + 'é'.repeat(7))) === 'lue'
+                    && (await put(maxKeptExt, 'mke')).status === 204
+                    && (await get('k'.repeat(223) + '.' + 'e'.repeat(31))) === 'mke',
+                'overlong names with very long extensions shorten cleanly',
+            );
+
+            // safeName boundary holds for overlong names: bad chars past byte 255 are still rejected,
+            // and leading dots or giant combining sequences never shorten to `.`, `..`, or empty
+            for (const [label, bad] of [
+                ['trailing /..', 'a'.repeat(300) + '%2F..%2Fevil.txt'],
+                ['leading ../', '..%2F' + 'a'.repeat(300) + '.txt'],
+                ['trailing backslash', 'a'.repeat(300) + '%5Cevil.txt'],
+                ['trailing NUL', 'a'.repeat(300) + '%00.txt'],
+            ]) {
+                check(
+                    (await fetch(`${base}/api/files/${bad}`, { method: 'PUT', body: 'x' })).status === 400,
+                    `overlong unsafe name rejected (${label})`,
+                );
+            }
+            const dotLead = '..' + 'p'.repeat(300) + '.txt';
+            const dotLeadNoExt = '..' + 'q'.repeat(300);
+            const zalgoDot = '..a' + '\u0301'.repeat(200);
+            const zalgoExt = 'a' + '\u0301'.repeat(200) + '.txt';
+            check(
+                (await put(dotLead, 'dotlead')).status === 204
+                    && (await get('..' + 'p'.repeat(249) + '.txt')) === 'dotlead'
+                    && (await put(dotLeadNoExt, 'dotlead2')).status === 204
+                    && (await get('..' + 'q'.repeat(253))) === 'dotlead2'
+                    && (await put(zalgoDot, 'zalgo1')).status === 204
+                    && (await get('..a' + '\u0301'.repeat(126))) === 'zalgo1'
+                    && (await put(zalgoExt, 'zalgo2')).status === 204
+                    && (await get('a' + '\u0301'.repeat(125) + '.txt')) === 'zalgo2'
+                    && fs.readdirSync(UPLOADS).every((f) => isSafeName(f) && Buffer.byteLength(f) <= MAX_NAME_BYTES)
+                    && !fs.readdirSync(DATA).some((f) => f.endsWith('.tmp')),
+                'shortened overlong dot-prefixed and combining-mark names stay safe with no temp left behind',
             );
 
             // upload bigger than the disk's spare space is refused before any body is read

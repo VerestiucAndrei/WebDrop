@@ -61,6 +61,11 @@
             box-sizing: border-box;
         }
 
+        textarea::placeholder {
+            color: #888;
+            opacity: 1; /* Firefox lowers placeholder opacity by default */
+        }
+
         /* One look for every button, the file picker's included. 44px is a comfortable touch target. */
         button,
         input[type="file"]::file-selector-button {
