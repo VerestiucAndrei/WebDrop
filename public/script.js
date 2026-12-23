@@ -45,6 +45,7 @@ function dropText(id) {
 // A page holds the lock named by its id for as long as it is open, so an id whose lock can be
 // had has no page left to send its text.
 const releases = [];
+let departures = 0; // times the page was left; that voids what it was granted before
 
 // A signal that aborts after `ms`. Safari < 16 has no AbortSignal.timeout().
 function giveUpAfter(ms) {
@@ -53,11 +54,13 @@ function giveUpAfter(ms) {
     return abort.signal;
 }
 
-function lockId(id, options) {
+function lockId(id, departure, options) {
     return new Promise((resolve) => {
         navigator.locks.request('webdrop-' + id, options, (lock) => {
-            resolve(!!lock);
-            return lock && new Promise((release) => releases.push(release));
+            // A grant that comes after the page was left is not kept: nothing would release it.
+            const keep = !!lock && departure === departures;
+            resolve(keep);
+            return keep && new Promise((release) => releases.push(release));
         }).catch(() => resolve(false));
     });
 }
@@ -65,13 +68,18 @@ function lockId(id, options) {
 // Asks for a free lock without a timer: a busy page's timer can run out before it hears of
 // the grant. The wait is for a page that is just going away.
 async function claim(id) {
-    return await lockId(id, { ifAvailable: true }) || lockId(id, { signal: giveUpAfter(500) });
+    const departure = departures;
+    return await lockId(id, departure, { ifAvailable: true })
+        || lockId(id, departure, { signal: giveUpAfter(500) });
 }
 claim(clientId);
 
 // A page that is left lets go at once, also if the browser keeps it for Back: engines differ
 // on what happens to a kept page's locks.
-window.addEventListener('pagehide', () => releases.splice(0).forEach((release) => release()));
+window.addEventListener('pagehide', () => {
+    departures++;
+    releases.splice(0).forEach((release) => release());
+});
 
 // Takes over the newest text a closed page left. Older ones of closed pages are deleted: the
 // newer text replaces the shared one anyway. Open pages' texts are theirs to send.
@@ -79,7 +87,9 @@ async function takeUnsent() {
     const ids = Object.keys(localStorage)
         .filter((key) => key.startsWith(UNSENT))
         .map((key) => key.slice(UNSENT.length));
+    const departure = departures;
     const closed = await Promise.all(ids.map((id) => claim(id)));
+    if (departure !== departures) return; // left meanwhile: `pageshow` starts this again
     // Read only now: until its page is gone, a stored text may still change or be confirmed.
     const [newest, ...older] = ids.filter((_, i) => closed[i])
         .map((id) => ({ id, ...JSON.parse(localStorage.getItem(UNSENT + id)) }))
@@ -92,6 +102,10 @@ async function takeUnsent() {
 // Puts that text back in the box, without waiting for the server, to be sent like any edit.
 async function restore() {
     textArea.readOnly = true; // or what is typed meanwhile would be lost to the restored text
+    // Chromium grants a prerendered page no locks until it is shown: the wait below would run out.
+    if (document.prerendering) {
+        await new Promise((shown) => document.addEventListener('prerenderingchange', shown, { once: true }));
+    }
     try {
         // One page at a time: two opening together could each take one of two leftovers, and
         // send the older one last.
