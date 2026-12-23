@@ -24,13 +24,16 @@ const textArea = document.getElementById('clip');
 // and edit number it is sent with. A page opened later sends on what a closed one left, under
 // the same id and number, so the server ignores what it already has.
 const UNSENT = 'unsent:'; // + client id
+let unstored = false; // the box holds text that storage would not take
 
 // Storage can be full or blocked. Neither may get in the way of typing or sending.
 function keepText() {
     try {
         // ponytail: rewrites the whole text on every keystroke; fine up to the few MB that fit.
         localStorage.setItem(UNSENT + clientId, JSON.stringify({ seq: version, at: Date.now(), text: textArea.value }));
+        unstored = false;
     } catch {
+        unstored = true;
         dropText(clientId); // an older copy must not come back in place of what's in the box now
     }
 }
@@ -39,19 +42,36 @@ function dropText(id) {
     try { localStorage.removeItem(UNSENT + id); } catch {}
 }
 
-// A page holds the lock named by its id until it is gone, however it goes, so an id whose lock
-// can be had has no page left to send its text. The wait is for a page that is just going away.
-function claim(id) {
-    const abort = new AbortController(); // Safari < 16 has no AbortSignal.timeout()
-    setTimeout(() => abort.abort(), 500);
+// A page holds the lock named by its id for as long as it is open, so an id whose lock can be
+// had has no page left to send its text.
+const releases = [];
+
+// A signal that aborts after `ms`. Safari < 16 has no AbortSignal.timeout().
+function giveUpAfter(ms) {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), ms);
+    return abort.signal;
+}
+
+function lockId(id, options) {
     return new Promise((resolve) => {
-        navigator.locks.request('webdrop-' + id, { signal: abort.signal }, () => {
-            resolve(true);
-            return new Promise(() => {}); // never released by us
+        navigator.locks.request('webdrop-' + id, options, (lock) => {
+            resolve(!!lock);
+            return lock && new Promise((release) => releases.push(release));
         }).catch(() => resolve(false));
     });
 }
+
+// Asks for a free lock without a timer: a busy page's timer can run out before it hears of
+// the grant. The wait is for a page that is just going away.
+async function claim(id) {
+    return await lockId(id, { ifAvailable: true }) || lockId(id, { signal: giveUpAfter(500) });
+}
 claim(clientId);
+
+// A page that is left lets go at once, also if the browser keeps it for Back: engines differ
+// on what happens to a kept page's locks.
+window.addEventListener('pagehide', () => releases.splice(0).forEach((release) => release()));
 
 // Takes over the newest text a closed page left. Older ones of closed pages are deleted: the
 // newer text replaces the shared one anyway. Open pages' texts are theirs to send.
@@ -73,7 +93,9 @@ async function takeUnsent() {
 async function restore() {
     textArea.readOnly = true; // or what is typed meanwhile would be lost to the restored text
     try {
-        const left = await takeUnsent();
+        // One page at a time: two opening together could each take one of two leftovers, and
+        // send the older one last.
+        const left = await navigator.locks.request('webdrop-restore', { signal: giveUpAfter(3000) }, takeUnsent);
         if (left) {
             clientId = left.id;
             version = left.seq;
@@ -82,7 +104,7 @@ async function restore() {
             showLinks();
         }
     } catch {
-        // Storage is blocked: there is nothing to restore.
+        // Storage or locks are blocked: nothing can be restored.
     }
     textArea.readOnly = false;
 }
@@ -127,6 +149,7 @@ function showRemote() {
 // POSTs the box as it is now. Sends may overlap: the server applies a page's edit numbers only
 // upwards, so an older one arriving late changes nothing.
 async function send(leaving) {
+    const sender = clientId;
     const sentVersion = version;
     const text = textArea.value;
     try {
@@ -134,7 +157,7 @@ async function send(leaving) {
             method: 'POST',
             // A retry carries the same number, so if only the reply was lost the server
             // won't apply the text a second time, over other devices' later edits.
-            headers: { 'X-Client-Id': clientId, 'X-Clip-Seq': sentVersion },
+            headers: { 'X-Client-Id': sender, 'X-Clip-Seq': sentVersion },
             body: text,
             // Lets the request outlive the page. Browsers refuse that for more than 64 KiB;
             // longer text is left to the stored copy if the page does go.
@@ -145,6 +168,7 @@ async function send(leaving) {
             signal: AbortSignal.timeout?.(30000 + Math.ceil(text.length / 10)),
         });
         if (!res.ok) return false;
+        if (sender !== clientId) return true; // the page has started over since (see `pageshow`)
         savedVersion = Math.max(savedVersion, sentVersion);
         shownRev = Math.max(shownRev, Number(res.headers.get('X-Clip-Rev')));
         if (savedVersion === version) dropText(clientId);
@@ -321,6 +345,18 @@ document.addEventListener('visibilitychange', () => {
 });
 
 restore().then(connect); // connect() sends what was restored
+
+// Back from the back/forward cache, where it held no lock, another page may have taken over
+// this one's id and text. So it starts over as a new page does, without needing the server.
+window.addEventListener('pageshow', (e) => {
+    if (!e.persisted) return;
+    // Text that was never stored can't have been taken over: carry on with it.
+    if (unstored) return void claim(clientId);
+    clientId = crypto.randomUUID();
+    claim(clientId);
+    version = savedVersion = 0;
+    restore().then(connect);
+});
 
 // ---- Files ----
 // Isolate a file name's text direction so an RTL name can't pull adjacent size, percentage,
