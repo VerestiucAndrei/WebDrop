@@ -21,21 +21,38 @@ const textArea = document.getElementById('clip');
 // ---- Text sync ----
 // The box holds unsent text while `version` is ahead of `savedVersion`. Until the server
 // confirms it, incoming text never replaces it: unsent local text wins.
-let version = 0;
+let version = 0; // counts local edits; with clientId it names a send
 let savedVersion = 0;
 let saving = false;
 let saveTimer;
-let awaitingSnapshot = false; // from a (re)connect until the stream's first message
+// The server numbers every version of the text. `shownRev` is the one the box is up to date
+// with, so a message with a lower number is late and must not replace anything.
+let shownRev = 0;
+let remote = null; // the stream's latest message, until the box can take it
 
 function scheduleSave(delay) {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(save, delay);
 }
 
-function endSnapshotWait() {
-    if (!awaitingSnapshot) return;
-    awaitingSnapshot = false;
-    scheduleSave(200); // confirms a send made while waiting; does nothing if all is saved
+function showRemote() {
+    // It waits while the box holds unsent text: the reply to that send then says whether the
+    // server took this message's text before ours (drop it) or after (show it).
+    if (!remote || version !== savedVersion) return;
+    const { rev, text } = remote;
+    remote = null;
+    if (rev < shownRev) return;
+    shownRev = rev;
+    if (textArea.value === text) return;
+    const { selectionStart, selectionEnd } = textArea;
+    textArea.value = text;
+    // ponytail: naive caret restore — clamps to new length, doesn't re-map offsets
+    // across the edit. Fine for a personal 2-device tool; diff-remap if it annoys.
+    textArea.setSelectionRange(
+        Math.min(selectionStart, text.length),
+        Math.min(selectionEnd, text.length)
+    );
+    showLinks(); // assigning .value fires no input event
 }
 
 // One POST at a time: parallel ones could arrive in the wrong order.
@@ -48,7 +65,9 @@ async function save() {
     try {
         const res = await fetch('/api/clip', {
             method: 'POST',
-            headers: { 'X-Client-Id': clientId },
+            // A retry carries the same number, so if only the reply was lost the server
+            // won't apply the text a second time, over other devices' later edits.
+            headers: { 'X-Client-Id': clientId, 'X-Clip-Seq': sentVersion },
             body: textArea.value,
             // A stalled mobile connection would otherwise block every later save. The extra
             // time per character lets a big paste finish on a slow link. `?.` because
@@ -56,16 +75,16 @@ async function save() {
             signal: AbortSignal.timeout?.(30000 + Math.ceil(textArea.value.length / 10)),
         });
         ok = res.ok;
+        if (ok) {
+            savedVersion = sentVersion;
+            shownRev = Math.max(shownRev, Number(res.headers.get('X-Clip-Rev')));
+        }
     } catch {
         // Unreachable or timed out; retried below.
     }
     saving = false;
-    // A connection's first message can be older than this send and, if large, still be
-    // downloading, so the text stays unsent until that message has been refused. Don't
-    // repeat it meanwhile: every repeat would overwrite other devices' edits.
-    if (ok && awaitingSnapshot && version === sentVersion) return; // endSnapshotWait() resumes
-    if (ok && !awaitingSnapshot) savedVersion = sentVersion;
     if (version !== savedVersion) scheduleSave(ok ? 200 : 2000);
+    else showRemote();
 }
 
 // Debounced so we POST once typing pauses, not per keystroke.
@@ -180,24 +199,8 @@ function connect() {
 
     es.onmessage = (e) => {
         if (es !== stream) return;
-        endSnapshotWait();
-        const incoming = JSON.parse(e.data);
-        if (textArea.value === incoming) return;
-        if (version !== savedVersion) {
-            // Refused. Counting it as a change makes a POST already in flight send again,
-            // in case the server took this write after ours.
-            version++;
-            return;
-        }
-        const { selectionStart, selectionEnd } = textArea;
-        textArea.value = incoming;
-        // ponytail: naive caret restore — clamps to new length, doesn't re-map offsets
-        // across the edit. Fine for a personal 2-device tool; diff-remap if it annoys.
-        textArea.setSelectionRange(
-            Math.min(selectionStart, incoming.length),
-            Math.min(selectionEnd, incoming.length)
-        );
-        showLinks(); // assigning .value fires no input event
+        remote = { rev: Number(e.lastEventId), text: JSON.parse(e.data) };
+        showRemote();
     };
     // The file list refreshes only from the server: on every upload/delete (from any
     // device, including the iOS Shortcut) and on every (re)connect, which also covers
@@ -210,13 +213,11 @@ function connect() {
         if (es !== stream) return;
         connectionStatus.textContent = '';
         connectionStatus.classList.remove('disconnected');
-        awaitingSnapshot = true;
         loadFiles();
         save(); // the server is reachable again, so don't wait for the retry timer
     };
     es.onerror = () => {
         if (es !== stream) return;
-        endSnapshotWait(); // a dropped connection's first message can't arrive
         setDisconnected();
         if (es.readyState === EventSource.CLOSED) scheduleReconnect();
     };
