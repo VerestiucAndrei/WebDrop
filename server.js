@@ -120,6 +120,13 @@ function sendJson(res, code, obj) {
     res.end(body);
 }
 
+// Explicit Content-Length keeps GET and HEAD error headers identical (without it,
+// Node adds Transfer-Encoding: chunked on GET and omits it on HEAD).
+function sendText(res, code, text = '') {
+    if (res.destroyed) return;
+    res.writeHead(code, { 'Content-Length': Buffer.byteLength(text) }).end(text);
+}
+
 function broadcast(payload, exceptId) {
     for (const client of sseClients) {
         if (client.id !== exceptId) client.res.write(payload);
@@ -162,56 +169,79 @@ const namesTag = (header, etag) => header.split(',').some((tag) => [etag, '*'].i
 
 // Sends an uploaded file, or the byte range asked for so an interrupted download can resume.
 function sendFile(req, res, filePath, name) {
+    if (res.destroyed) return;
     let fd;
     try {
         fd = fs.openSync(filePath, 'r');
     } catch {
-        res.writeHead(404).end('Not found');
+        sendText(res, 404, 'Not found');
         return;
     }
-    const reply = (code, headers, body) => { // an answer without the file's bytes
-        fs.closeSync(fd);
-        res.writeHead(code, headers).end(body);
+    const closeFd = () => {
+        if (fd !== null) {
+            const toClose = fd;
+            fd = null;
+            fs.closeSync(toClose);
+        }
     };
-    // Everything below describes this open file, so one deleted or replaced mid-request
-    // can't have its bytes sent under another file's headers.
-    const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) return reply(404, {}, 'Not found');
-    const size = Number(stat.size);
-    // Uploads never rewrite a file, so new content under an old name gets a new ETag. There is
-    // deliberately no Last-Modified: its one-second resolution would let a resume splice
-    // together two files written in the same second.
-    const etag = `"${stat.ino}-${stat.size}-${stat.mtimeNs}"`;
-    // 'no-cache': the same name may hold a different file next time, so always ask again.
-    const caching = { 'ETag': etag, 'Cache-Control': 'no-cache' };
-    // Resumed downloads say which content they started with: Firefox in If-Match (refused if
-    // it is gone), Chrome in If-Range (answered with the whole current file).
-    const ifMatch = req.headers['if-match'];
-    if (ifMatch && !namesTag(ifMatch, etag)) return reply(412);
-    // A browser checking its cached copy. This comparison ignores the weak marker.
-    const ifNoneMatch = req.headers['if-none-match'];
-    if (ifNoneMatch && namesTag(ifNoneMatch.replaceAll('W/', ''), etag)) return reply(304, caching);
-    const ifRange = req.headers['if-range'];
-    const range = !ifRange || ifRange === etag ? parseRange(req.headers.range, size) : null;
-    if (range === false) return reply(416, { 'Content-Range': `bytes */${size}` });
+    try {
+        const reply = (code, headers, body) => { // an answer without the file's bytes
+            closeFd();
+            if (!res.destroyed) res.writeHead(code, headers).end(body);
+        };
+        // Everything below describes this open file, so one deleted or replaced mid-request
+        // can't have its bytes sent under another file's headers.
+        const stat = fs.fstatSync(fd, { bigint: true });
+        if (!stat.isFile()) {
+            closeFd();
+            sendText(res, 404, 'Not found');
+            return;
+        }
+        const size = Number(stat.size);
+        // Uploads never rewrite a file, so new content under an old name gets a new ETag. There is
+        // deliberately no Last-Modified: its one-second resolution would let a resume splice
+        // together two files written in the same second.
+        const etag = `"${stat.ino}-${stat.size}-${stat.mtimeNs}"`;
+        // 'no-cache': the same name may hold a different file next time, so always ask again.
+        const caching = { 'ETag': etag, 'Cache-Control': 'no-cache' };
+        // Resumed downloads say which content they started with: Firefox in If-Match (refused if
+        // it is gone), Chrome in If-Range (answered with the whole current file).
+        const ifMatch = req.headers['if-match'];
+        if (ifMatch && !namesTag(ifMatch, etag)) return reply(412, { 'Content-Length': 0 });
+        // A browser checking its cached copy. This comparison ignores the weak marker.
+        const ifNoneMatch = req.headers['if-none-match'];
+        if (ifNoneMatch && namesTag(ifNoneMatch.replaceAll('W/', ''), etag)) return reply(304, caching);
+        const isHead = req.method === 'HEAD';
+        // Range is only defined for GET (RFC 9110 §14.2); HEAD answers as if none was sent.
+        const ifRange = req.headers['if-range'];
+        const range = !isHead && (!ifRange || ifRange === etag) ? parseRange(req.headers.range, size) : null;
+        if (range === false) return reply(416, { 'Content-Range': `bytes */${size}`, 'Content-Length': 0 });
 
-    const type = new URL(req.url, `http://${HOST}`).searchParams.get('inline') === '1' && inlineType(name);
-    // RFC 5987 filename*: a raw name with a character outside Latin-1 (ă, emoji)
-    // makes Node throw ERR_INVALID_CHAR.
-    // encodeURIComponent leaves ' ( ) * unescaped, but attr-char forbids them.
-    const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-    res.writeHead(range ? 206 : 200, {
-        'Content-Type': type || 'application/octet-stream',
-        'Content-Disposition': `${type ? 'inline' : 'attachment'}; filename*=UTF-8''${encoded}`,
-        'Content-Length': range ? range.end - range.start + 1 : size,
-        ...(range && { 'Content-Range': `bytes ${range.start}-${range.end}/${size}` }),
-        'X-Content-Type-Options': 'nosniff', // never guess a type other than the one above
-        'Accept-Ranges': 'bytes',
-        ...caching,
-    });
-    // pipeline destroys the read stream on client disconnect (closing the fd)
-    // and handles read errors instead of letting them crash the process.
-    stream.pipeline(fs.createReadStream(filePath, { fd, ...range }), res, () => {});
+        const type = new URL(req.url, `http://${HOST}`).searchParams.get('inline') === '1' && inlineType(name);
+        // RFC 5987 filename*: a raw name with a character outside Latin-1 (ă, emoji)
+        // makes Node throw ERR_INVALID_CHAR.
+        // encodeURIComponent leaves ' ( ) * unescaped, but attr-char forbids them.
+        const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+        const headers = {
+            'Content-Type': type || 'application/octet-stream',
+            'Content-Disposition': `${type ? 'inline' : 'attachment'}; filename*=UTF-8''${encoded}`,
+            'Content-Length': range ? range.end - range.start + 1 : size,
+            ...(range && { 'Content-Range': `bytes ${range.start}-${range.end}/${size}` }),
+            'X-Content-Type-Options': 'nosniff', // never guess a type other than the one above
+            'Accept-Ranges': 'bytes',
+            ...caching,
+        };
+        if (isHead) return reply(200, headers);
+        res.writeHead(range ? 206 : 200, headers);
+        // pipeline destroys the read stream on client disconnect (closing the fd)
+        // and handles read errors instead of letting them crash the process.
+        const rs = fs.createReadStream(filePath, { fd, ...range });
+        fd = null;
+        stream.pipeline(rs, res, () => {});
+    } catch (err) {
+        closeFd();
+        throw err;
+    }
 }
 
 function serveStatic(req, res) {
@@ -220,7 +250,7 @@ function serveStatic(req, res) {
         urlPath = decodeURIComponent(req.url.split('?')[0]);
     } catch {
         // Turn malformed percent-escapes into 400 rather than letting them fall through as 500.
-        res.writeHead(400).end('Bad URL');
+        sendText(res, 400, 'Bad URL');
         return;
     }
     if (urlPath === '/') urlPath = '/index.html';
@@ -228,16 +258,23 @@ function serveStatic(req, res) {
     // sibling such as `public-old/` from passing a bare prefix check.
     const filePath = path.join(PUBLIC, urlPath);
     if (!filePath.startsWith(PUBLIC + path.sep)) {
-        res.writeHead(403).end('Forbidden');
+        sendText(res, 403, 'Forbidden');
         return;
     }
     fs.stat(filePath, (err, stat) => {
         if (res.destroyed) return;
         if (err || !stat.isFile()) {
-            res.writeHead(404).end('Not found');
+            sendText(res, 404, 'Not found');
             return;
         }
-        res.writeHead(200, { 'Content-Type': CONTENT_TYPES[path.extname(filePath)] || 'application/octet-stream' });
+        res.writeHead(200, {
+            'Content-Type': CONTENT_TYPES[path.extname(filePath)] || 'application/octet-stream',
+            'Content-Length': stat.size,
+        });
+        if (req.method === 'HEAD') {
+            res.end();
+            return;
+        }
         stream.pipeline(fs.createReadStream(filePath), res, () => {});
     });
 }
@@ -307,7 +344,7 @@ async function handle(req, res) {
     if (url.startsWith('/api/files/')) {
         const name = safeName(url.slice('/api/files/'.length));
         if (!name) {
-            res.writeHead(400).end('Bad file name');
+            sendText(res, 400, 'Bad file name');
             return;
         }
         const filePath = path.join(UPLOADS, name);
@@ -350,7 +387,7 @@ async function handle(req, res) {
             return;
         }
 
-        if (req.method === 'GET') {
+        if (req.method === 'GET' || req.method === 'HEAD') {
             sendFile(req, res, filePath, name);
             return;
         }
@@ -369,7 +406,7 @@ async function handle(req, res) {
     }
 
     // ---- Static frontend ----
-    if (req.method === 'GET') {
+    if (req.method === 'GET' || req.method === 'HEAD') {
         serveStatic(req, res);
         return;
     }
@@ -1035,6 +1072,249 @@ function selftest() {
                 fs.createReadStream = origCreateReadStream;
             }
             check(swapped && swapBody === 'old content', 'a file replaced mid-request is served whole from the old one');
+
+            // HEAD answers with the same status and headers as GET, without a body,
+            // closing descriptors without reading the file (Range is ignored per RFC 9110 §14.2)
+            const rawRequest = (method, reqPath, reqHeaders = {}) => new Promise((resolve, reject) => {
+                const sock = net.connect(server.address().port, HOST, () => {
+                    const lines = [
+                        `${method} ${reqPath} HTTP/1.1`,
+                        `Host: ${HOST}`,
+                        'Connection: close',
+                        ...Object.entries(reqHeaders).map(([k, v]) => `${k}: ${v}`),
+                        '',
+                        '',
+                    ];
+                    sock.write(lines.join('\r\n'));
+                });
+                const chunks = [];
+                sock.setTimeout(2000, () => sock.destroy(new Error(`timeout on ${method} ${reqPath}`)));
+                sock.on('data', (c) => chunks.push(c));
+                sock.on('error', reject);
+                sock.on('end', () => {
+                    const raw = Buffer.concat(chunks);
+                    const sep = raw.indexOf('\r\n\r\n');
+                    if (sep === -1) { reject(new Error(`malformed response on ${method} ${reqPath}`)); return; }
+                    const lines = raw.subarray(0, sep).toString('latin1').split('\r\n');
+                    const status = Number(lines[0].split(' ')[1]);
+                    const headers = {};
+                    for (const line of lines.slice(1)) {
+                        const i = line.indexOf(':');
+                        headers[line.slice(0, i).toLowerCase()] = line.slice(i + 1).trim();
+                    }
+                    delete headers.date;
+                    resolve({ status, headers, body: raw.subarray(sep + 4) });
+                });
+            });
+            const sameHeaders = (a, b) => {
+                const keys = Object.keys(a);
+                return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
+            };
+            const headMatchesGet = async (reqPath, reqHeaders = {}) => {
+                const g = await rawRequest('GET', reqPath, reqHeaders);
+                const h = await rawRequest('HEAD', reqPath, reqHeaders);
+                return {
+                    get: g,
+                    head: h,
+                    ok: h.status === g.status && h.body.length === 0 && sameHeaders(h.headers, g.headers),
+                };
+            };
+
+            const headBytes = crypto.randomBytes(256);
+            await put('head-photo.jpg', headBytes);
+            await put('head-page.html', '<script>alert(1)</script>');
+            await put('head-ă 📷.txt', 'hello');
+            await put('head-empty.bin', '');
+
+            const headFile = await headMatchesGet('/api/files/head-photo.jpg');
+            const headEtag = headFile.head.headers.etag;
+            check(
+                headFile.ok && headFile.head.status === 200
+                    && headFile.head.headers['content-length'] === '256'
+                    && headFile.head.headers['accept-ranges'] === 'bytes'
+                    && /^"[^"]+"$/.test(headEtag || '')
+                    && headFile.head.headers['content-disposition'] === "attachment; filename*=UTF-8''head-photo.jpg",
+                'HEAD on an uploaded file matches GET headers with no body',
+            );
+            const headInline = await headMatchesGet('/api/files/head-photo.jpg?inline=1');
+            check(
+                headInline.ok && headInline.head.status === 200
+                    && headInline.head.headers['content-type'] === 'image/jpeg'
+                    && headInline.head.headers['content-disposition'].startsWith('inline;'),
+                'HEAD with ?inline=1 matches GET headers for allow-listed files',
+            );
+            const headBlockedInline = await headMatchesGet('/api/files/head-page.html?inline=1');
+            check(
+                headBlockedInline.ok && headBlockedInline.head.status === 200
+                    && headBlockedInline.head.headers['content-type'] === 'application/octet-stream'
+                    && headBlockedInline.head.headers['content-disposition'].startsWith('attachment;'),
+                'HEAD with ?inline=1 keeps scriptable files as attachments',
+            );
+            const headNonAscii = await headMatchesGet(`/api/files/${encodeURIComponent('head-ă 📷.txt')}`);
+            check(headNonAscii.ok && headNonAscii.head.status === 200, 'HEAD on non-ASCII file name matches GET headers');
+            const headEmpty = await headMatchesGet('/api/files/head-empty.bin');
+            check(
+                headEmpty.ok && headEmpty.head.status === 200 && headEmpty.head.headers['content-length'] === '0',
+                'HEAD on an empty file matches GET headers with Content-Length 0',
+            );
+
+            // conditional HEAD requests
+            const head304 = await headMatchesGet('/api/files/head-photo.jpg', { 'If-None-Match': headEtag });
+            const head304Weak = await headMatchesGet('/api/files/head-photo.jpg', { 'If-None-Match': `W/${headEtag}` });
+            const headStaleInm = await headMatchesGet('/api/files/head-photo.jpg', { 'If-None-Match': '"stale"' });
+            const head412 = await headMatchesGet('/api/files/head-photo.jpg', { 'If-Match': '"stale"' });
+            const headMatch = await headMatchesGet('/api/files/head-photo.jpg', { 'If-Match': headEtag });
+            check(
+                head304.ok && head304.head.status === 304 && head304.head.headers.etag === headEtag
+                    && head304Weak.ok && head304Weak.head.status === 304
+                    && headStaleInm.ok && headStaleInm.head.status === 200
+                    && head412.ok && head412.head.status === 412
+                    && headMatch.ok && headMatch.head.status === 200,
+                'conditional HEAD requests (304, 412, matching/stale ETags) match GET',
+            );
+
+            // Range is ignored for HEAD (valid, unsatisfiable and empty-file ranges all answer as plain HEAD)
+            for (const [label, reqPath, reqHeaders, expected] of [
+                ['valid range', '/api/files/head-photo.jpg', { Range: 'bytes=0-3' }, headFile.head],
+                ['valid range with If-Range', '/api/files/head-photo.jpg', { Range: 'bytes=0-3', 'If-Range': headEtag }, headFile.head],
+                ['unsatisfiable range', '/api/files/head-photo.jpg', { Range: 'bytes=99999-' }, headFile.head],
+                ['empty-file range', '/api/files/head-empty.bin', { Range: 'bytes=0-' }, headEmpty.head],
+            ]) {
+                const hr = await rawRequest('HEAD', reqPath, reqHeaders);
+                check(
+                    hr.status === 200 && hr.body.length === 0
+                        && !('content-range' in hr.headers)
+                        && sameHeaders(hr.headers, expected.headers),
+                    `HEAD ignores ${label}`,
+                );
+            }
+            const headRange412 = await rawRequest('HEAD', '/api/files/head-photo.jpg', { Range: 'bytes=0-3', 'If-Match': '"stale"' });
+            check(headRange412.status === 412 && headRange412.body.length === 0, 'HEAD with Range still enforces If-Match');
+
+            // missing files, directories, static page and path checks on HEAD
+            const headMissing = await headMatchesGet('/api/files/no-such-file.bin');
+            check(headMissing.ok && headMissing.head.status === 404, 'HEAD on missing file matches GET 404');
+            const headDir = path.join(UPLOADS, 'head-dir');
+            fs.mkdirSync(headDir);
+            let headDirRes;
+            const dirOpened = [];
+            const dirClosed = [];
+            const { openSync: dirOrigOpen, closeSync: dirOrigClose } = fs;
+            fs.openSync = (...args) => { const fd = dirOrigOpen(...args); dirOpened.push(fd); return fd; };
+            fs.closeSync = (fd) => { dirClosed.push(fd); dirOrigClose(fd); };
+            try {
+                headDirRes = await headMatchesGet('/api/files/head-dir');
+            } finally {
+                Object.assign(fs, { openSync: dirOrigOpen, closeSync: dirOrigClose });
+                fs.rmdirSync(headDir);
+            }
+            check(
+                headDirRes.ok && headDirRes.head.status === 404 && dirOpened.join() === dirClosed.join(),
+                'HEAD on non-file entry matches GET 404 without leaking a descriptor',
+            );
+
+            const indexSize = String(fs.statSync(path.join(PUBLIC, 'index.html')).size);
+            const headPage = await headMatchesGet('/');
+            const headScript = await headMatchesGet('/script.js');
+            const headStatic404 = await headMatchesGet('/no-such-page');
+            check(
+                headPage.ok && headPage.head.status === 200
+                    && headPage.head.headers['content-type'] === 'text/html; charset=utf-8'
+                    && headPage.head.headers['content-length'] === indexSize
+                    && headScript.ok && headScript.head.status === 200
+                    && headStatic404.ok && headStatic404.head.status === 404,
+                'HEAD on the page, static assets and missing static paths matches GET headers with no body',
+            );
+
+            const headBadFile = await headMatchesGet('/api/files/..%2f..%2fserver.js');
+            const headBadEscape = await headMatchesGet('/api/files/%E0%A4%A');
+            const headStaticEscape = await headMatchesGet('/..%2fserver.js');
+            const headMalformed = await headMatchesGet('/%E0%A4%A');
+            check(
+                headBadFile.ok && headBadFile.head.status === 400
+                    && headBadEscape.ok && headBadEscape.head.status === 400
+                    && headStaticEscape.ok && headStaticEscape.head.status === 403
+                    && headMalformed.ok && headMalformed.head.status === 400,
+                'HEAD enforces the same safeName and static path checks as GET',
+            );
+
+            // HEAD must close the file descriptor without reading bytes, including when the client disconnects
+            {
+                const { openSync: origOpen, closeSync: origClose, createReadStream: origStream, read: origRead, readSync: origReadSync } = fs;
+                const headOpened = [];
+                const headClosed = [];
+                let readOrStreamed = false;
+                let destroyOnOpen = null;
+                fs.openSync = (...args) => {
+                    const fd = origOpen(...args);
+                    headOpened.push(fd);
+                    if (destroyOnOpen) {
+                        const target = destroyOnOpen;
+                        destroyOnOpen = null;
+                        target.destroy();
+                    }
+                    return fd;
+                };
+                fs.closeSync = (fd) => { headClosed.push(fd); origClose(fd); };
+                fs.createReadStream = (...args) => { readOrStreamed = true; return origStream(...args); };
+                fs.read = (...args) => { readOrStreamed = true; return origRead(...args); };
+                fs.readSync = (...args) => { readOrStreamed = true; return origReadSync(...args); };
+                try {
+                    await rawRequest('HEAD', '/api/files/head-photo.jpg');
+                    await rawRequest('HEAD', '/api/files/head-photo.jpg?inline=1');
+                    await rawRequest('HEAD', '/api/files/head-photo.jpg', { Range: 'bytes=0-3' });
+                    await rawRequest('HEAD', '/api/files/head-photo.jpg', { 'If-None-Match': headEtag });
+                    await rawRequest('HEAD', '/api/files/head-photo.jpg', { 'If-Match': '"stale"' });
+                    await rawRequest('HEAD', '/');
+
+                    // simulate a disconnect right after openSync returns the fd
+                    await new Promise((resolve) => {
+                        let settled = false;
+                        let sock = null;
+                        const done = () => {
+                            if (settled) return;
+                            settled = true;
+                            clearTimeout(timer);
+                            if (sock && !sock.destroyed) sock.destroy();
+                            resolve();
+                        };
+                        const timer = setTimeout(done, 2000);
+                        server.prependOnceListener('request', (req, res) => {
+                            destroyOnOpen = res;
+                            res.once('close', done);
+                        });
+                        sock = net.connect(server.address().port, HOST, () => {
+                            sock.write(`HEAD /api/files/head-photo.jpg HTTP/1.1\r\nHost: ${HOST}\r\n\r\n`);
+                        });
+                        sock.on('error', () => {});
+                        sock.on('close', done);
+                    });
+                } finally {
+                    Object.assign(fs, { openSync: origOpen, closeSync: origClose, createReadStream: origStream, read: origRead, readSync: origReadSync });
+                }
+                check(
+                    headOpened.length === 6 && headOpened.join() === headClosed.join() && !readOrStreamed,
+                    'HEAD closes every file descriptor without reading bytes, including on client disconnect',
+                );
+            }
+
+            // HEAD /api/clip/stream must not open an SSE stream or register a client
+            const headStream = await rawRequest('HEAD', '/api/clip/stream?clientId=head-probe');
+            check(
+                headStream.status === 404 && headStream.body.length === 0 && sseClients.size === 0,
+                'HEAD /api/clip/stream answers 404 without registering an SSE client',
+            );
+
+            // other methods stay unchanged
+            const postFile = await fetch(`${base}/api/files/head-photo.jpg`, { method: 'POST', body: 'nope' });
+            const postRoot = await fetch(`${base}/`, { method: 'POST', body: 'nope' });
+            const intact = Buffer.from(await (await fetch(`${base}/api/files/head-photo.jpg`)).arrayBuffer());
+            check(
+                postFile.status === 404 && (await postFile.text()) === 'Not found'
+                    && postRoot.status === 404 && (await postRoot.text()) === 'Not found'
+                    && intact.equals(headBytes),
+                'POST on files and root still answers 404 without modifying files',
+            );
 
             console.log('\nAll self-tests passed.');
             finish(0);
