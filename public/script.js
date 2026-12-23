@@ -101,6 +101,7 @@ async function takeUnsent() {
 
 // Puts that text back in the box, without waiting for the server, to be sent like any edit.
 async function restore() {
+    const departure = departures;
     textArea.readOnly = true; // or what is typed meanwhile would be lost to the restored text
     // Chromium grants a prerendered page no locks until it is shown: the wait below would run out.
     if (document.prerendering) {
@@ -110,7 +111,7 @@ async function restore() {
         // One page at a time: two opening together could each take one of two leftovers, and
         // send the older one last.
         const left = await navigator.locks.request('webdrop-restore', { signal: giveUpAfter(3000) }, takeUnsent);
-        if (left) {
+        if (left && departure === departures) {
             clientId = left.id;
             version = left.seq;
             savedVersion = version - 1;
@@ -120,7 +121,8 @@ async function restore() {
     } catch {
         // Storage or locks are blocked: nothing can be restored.
     }
-    textArea.readOnly = false;
+    // If the page was left meanwhile, the restore `pageshow` started unlocks the box.
+    if (departure === departures) textArea.readOnly = false;
 }
 
 // ---- Text sync ----
