@@ -17,6 +17,10 @@ const SELFTEST = process.argv.includes('--selftest');
 const DATA = SELFTEST ? fs.mkdtempSync(path.join(os.tmpdir(), 'webdrop-selftest-')) : path.join(__dirname, 'data');
 const UPLOADS = path.join(DATA, 'uploads');
 const CLIP_FILE = path.join(DATA, 'clip.txt');
+const APPLIED_FILE = path.join(DATA, 'clip-applied.json');
+// ponytail: each page load that edits takes one entry. A resend is recognised until this many
+// other page loads have edited since; raise it if that ever happens between two retries.
+const APPLIED_MAX = 1000;
 // Uploads are refused once they'd leave less than this free on the disk, so a full
 // vault can never starve the OS (logs, tailscaled) of space on the shared volume.
 const RESERVE_BYTES = 2 * 1024 ** 3;
@@ -24,8 +28,54 @@ const RESERVE_BYTES = 2 * 1024 ** 3;
 fs.mkdirSync(UPLOADS, { recursive: true });
 
 // In-memory clip cache, written through to disk so text survives a restart.
-let clipText = fs.existsSync(CLIP_FILE) ? fs.readFileSync(CLIP_FILE, 'utf8') : '';
+let clipText;
+// Numbers each version of the text, so a page can tell a late message from a new one.
+let clipRev;
+// Page's client id -> [edit number, revision] of its last applied send, longest idle first.
+let applied;
 const sseClients = new Set(); // { res, id }
+
+function loadClip() {
+    clipText = fs.existsSync(CLIP_FILE) ? fs.readFileSync(CLIP_FILE, 'utf8') : '';
+    // The clock, not a count from zero: pages left open across a restart must still see
+    // newer text as newer.
+    clipRev = Date.now();
+    try {
+        applied = new Map(JSON.parse(fs.readFileSync(APPLIED_FILE, 'utf8')));
+    } catch {
+        applied = new Map(); // not written yet; a damaged one only costs the resend check
+    }
+}
+loadClip();
+
+// The revision rides in the SSE `id:` field, so `data:` stays the plain JSON string that
+// pages still running an older script expect.
+const clipMessage = () => `id: ${clipRev}\ndata: ${JSON.stringify(clipText)}\n\n`;
+
+// Takes a page's new text and returns its revision. A page numbers its edits (`seq`), which
+// tells a resend of an applied one (only the reply was lost) from a send that never arrived:
+// applying it again would undo what other devices wrote since.
+function applyClip(text, clientId, seq) {
+    const last = applied.get(clientId);
+    if (seq && last && seq <= last[0]) return last[1];
+    clipText = text;
+    clipRev = Math.max(clipRev + 1, Date.now());
+    if (seq) {
+        applied.delete(clientId); // re-inserted at the end, away from the eviction below
+        applied.set(clientId, [seq, clipRev]);
+        if (applied.size > APPLIED_MAX) applied.delete(applied.keys().next().value);
+    }
+    // Synchronous and text first: the list must never get ahead of the text on disk, or
+    // after a restart the resend of a lost text would be refused.
+    try {
+        fs.writeFileSync(CLIP_FILE, clipText);
+        fs.writeFileSync(APPLIED_FILE, JSON.stringify([...applied]));
+    } catch (err) {
+        console.error('Failed to save the text:', err.message);
+    }
+    broadcast(clipMessage(), clientId);
+    return clipRev;
+}
 
 const CONTENT_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -232,10 +282,9 @@ async function handle(req, res) {
             return;
         }
         const body = await readBody(req);
-        clipText = body.toString('utf8');
-        fs.writeFile(CLIP_FILE, clipText, () => {});
-        broadcast(`data: ${JSON.stringify(clipText)}\n\n`, req.headers['x-client-id']);
-        res.writeHead(204).end();
+        const seq = Number(req.headers['x-clip-seq']) || 0; // 0: the sender doesn't number its edits
+        const rev = applyClip(body.toString('utf8'), req.headers['x-client-id'], seq);
+        res.writeHead(204, { 'X-Clip-Rev': rev }).end();
         return;
     }
 
@@ -250,7 +299,7 @@ async function handle(req, res) {
         const streamId = new URL(req.url, `http://${HOST}`).searchParams.get('clientId');
         const client = { res, id: streamId || crypto.randomUUID() };
         sseClients.add(client);
-        res.write(`data: ${JSON.stringify(clipText)}\n\n`); // send current state immediately
+        res.write(clipMessage()); // send current state immediately
         const keepAlive = setInterval(() => res.write(': ping\n\n'), 25000);
         req.on('close', () => {
             clearInterval(keepAlive);
@@ -614,6 +663,86 @@ function selftest() {
                 sock.on('close', resolve);
             });
             check((await clip()) === 'hello world', 'server still up and clip intact after truncated POST');
+
+            // every version of the text is numbered: the number is the stream message's SSE
+            // id, and its data stays a plain JSON string for pages running an older script
+            const listen = async () => {
+                const abort = new AbortController();
+                const res = await fetch(`${base}/api/clip/stream`, { signal: abort.signal });
+                const reader = res.body.getReader();
+                let buffer = '';
+                const next = async () => {
+                    while (!buffer.includes('\n\n')) buffer += Buffer.from((await reader.read()).value);
+                    const end = buffer.indexOf('\n\n') + 2;
+                    const [, rev, data] = /^id: (\d+)\ndata: (.*)\n\n$/.exec(buffer.slice(0, end)) || [];
+                    buffer = buffer.slice(end);
+                    return { rev: Number(rev), text: data && JSON.parse(data) };
+                };
+                return { next, close: () => abort.abort() };
+            };
+            const send = async (client, seq, body) => {
+                const headers = { 'X-Client-Id': client, ...(seq && { 'X-Clip-Seq': seq }) };
+                const res = await fetch(`${base}/api/clip`, { method: 'POST', headers, body });
+                return { status: res.status, rev: Number(res.headers.get('x-clip-rev')) };
+            };
+            const listener = await listen();
+            await listener.next();
+
+            const first = await send('A', 1, 'note');
+            const pushed = await listener.next();
+            check(
+                first.status === 204 && first.rev > 0 && pushed.rev === first.rev && pushed.text === 'note',
+                'each version of the text is numbered, in the reply and in the stream',
+            );
+            const later = await send('B', 1, 'note + more');
+            check(later.rev > first.rev && (await listener.next()).rev === later.rev, 'a later edit gets a higher number');
+
+            // A never saw its reply and sends again: applying that would undo B's edit
+            const resent = await send('A', 1, 'note');
+            check(
+                resent.status === 204 && resent.rev === first.rev && (await clip()) === 'note + more',
+                'a resend of an applied edit is not applied over a later one',
+            );
+            const newer = await send('A', 2, 'note, and more from A');
+            check(
+                newer.rev > later.rev && (await listener.next()).text === 'note, and more from A',
+                'the same page\'s newer edit is applied, and the refused resend was never pushed',
+            );
+            await send('B', 2, 'B again');
+            await send('A', 1, 'note');
+            check((await clip()) === 'B again', 'an old request arriving late is not applied either');
+            await send('old', 0, 'from an old page');
+            await send('B', 3, 'B once more');
+            await send('old', 0, 'from an old page');
+            check((await clip()) === 'from an old page', 'a sender that does not number its edits is always applied');
+            listener.close();
+
+            // a restart (every deploy) forgets everything that is only in memory
+            const restart = async () => {
+                await new Promise((resolve) => setTimeout(resolve, 5)); // the clock has to move on
+                clipText = '';
+                clipRev = 0;
+                applied.clear();
+                loadClip();
+                const after = await listen();
+                const message = await after.next();
+                after.close();
+                return message;
+            };
+            const beforeRestart = await send('A', 3, 'before the restart');
+            const lastBeforeRestart = await send('B', 4, 'B before the restart');
+            const restarted = await restart();
+            check(
+                restarted.text === 'B before the restart' && restarted.rev > lastBeforeRestart.rev,
+                'after a restart the text is still there and numbered higher than before',
+            );
+            const resentAfter = await send('A', 3, 'before the restart');
+            check(
+                resentAfter.rev === beforeRestart.rev && (await clip()) === 'B before the restart',
+                'a resend is still recognised after a restart',
+            );
+            fs.writeFileSync(APPLIED_FILE, 'not json');
+            check((await restart()).text === 'B before the restart', 'a damaged list of applied edits does not stop the start');
 
             // a file deleted between readdir and stat must be skipped (200), not 500 or crash
             await fetch(`${base}/api/files/vanish.txt`, { method: 'PUT', body: 'bye' });

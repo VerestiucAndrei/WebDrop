@@ -67,6 +67,7 @@ node server.js --selftest
 This starts the server on a random port with a throwaway data folder and checks, end to end:
 
 * text round trip, and that a text edit without `X-Client-Id` is refused;
+* that a text edit sent again after a lost reply isn't applied over later edits, also after a restart;
 * upload, list, download and delete, including a file name with diacritics and an emoji;
 * that only allow-listed types are shown in the browser, so HTML and SVG uploads always download;
 * byte ranges (valid, invalid and past the end), and that a replaced or deleted file can't be resumed;
@@ -81,14 +82,14 @@ It never touches the real `data/` folder, so it's safe to run anywhere. CI runs 
 
 * **No login, on purpose.** It is a single-user tool, and Tailscale already authenticates every device. Adding accounts would add attack surface without adding protection.
 * **Zero dependencies.** There is no `package.json` and nothing to `npm install`. Nothing needs auditing or patching, and deploying is just `git pull` and a restart.
-* **Last writer wins.** Every edit sends the whole text, debounced by 200 ms. If two devices edit at the same moment, the later edit wins. Text that hasn't reached the server yet stays in the box and is retried until it does, then replaces whatever other devices wrote in the meantime. That's fine for one person moving text between devices; real-time collaboration would need OT or CRDTs.
+* **Last writer wins.** Every edit sends the whole text, debounced by 200 ms. If two devices edit at the same moment, the later edit wins. Text that hasn't reached the server yet stays in the box and is retried until it does, then replaces whatever other devices wrote in the meantime. Text that did reach the server counts as sent even if the reply got lost: sending it again changes nothing, and a late message never replaces newer text. That's fine for one person moving text between devices; real-time collaboration would need OT or CRDTs.
 
 ## API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` / `POST` | `/api/clip` | Read / replace the shared text (`POST` needs an `X-Client-Id` header) |
-| `GET` | `/api/clip/stream` | SSE stream of text updates, plus `files` events when the file list changes |
+| `GET` / `POST` | `/api/clip` | Read / replace the shared text. `POST` needs an `X-Client-Id` header and answers with the text's revision number in `X-Clip-Rev`. A sender that may retry can add `X-Clip-Seq`, a number it raises with every edit: a repeat of an applied one is then ignored |
+| `GET` | `/api/clip/stream` | SSE stream of text updates, each with its revision number as the event `id`, plus `files` events when the file list changes |
 | `GET` | `/api/files` | List files newest first with sizes, modification times (`mtime`, ms since epoch) and whether each can be shown in the browser (`inline`), plus `totalBytes` and `maxBytes` (used + remaining upload space) |
 | `PUT` | `/api/files/:name` | Upload a file; the request body is the raw file bytes. Nothing is overwritten: if the name is taken, the file is stored as `name (1).ext`, `name (2).ext` and so on (a very long name is shortened to fit the number) |
 | `GET` | `/api/files/:name` | Download a file. With `?inline=1`, PDFs, plain text and common image, audio and video formats are sent for the browser to show; every other type, HTML and SVG included, still downloads. A single byte `Range` is answered with `206`, so an interrupted download can resume: send the `ETag` back in `If-Range` (a changed file is then sent whole) or `If-Match` (a changed file is then refused with `412`). `If-None-Match` with the current `ETag` is answered with `304` |
