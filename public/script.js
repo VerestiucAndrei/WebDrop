@@ -266,6 +266,7 @@ function listMessage(text) {
 function fileRow(file) {
     const line = document.createElement('li');
     line.className = 'file-row';
+    line.dataset.name = file.name; // how showList finds the same file again
 
     const fileUrl = '/api/files/' + encodeURIComponent(file.name);
 
@@ -317,6 +318,26 @@ function fileRow(file) {
     return line;
 }
 
+// Replacing the list's items takes focus away from a focused link or button, which drops a
+// keyboard or screen reader user at the top of the page. So give it back: to the same control
+// of the same file, or, if that file is gone, of the next one down, else of the nearest one
+// above, else to the file picker. If nothing in a row had focus, it isn't touched.
+function showList(items) {
+    const focused = document.activeElement;
+    const rows = [...fileList.querySelectorAll('.file-row')];
+    const at = rows.findIndex((row) => row.contains(focused));
+    fileList.replaceChildren(...items);
+    if (at < 0) return;
+
+    const control = [...rows[at].querySelectorAll('a, button')].indexOf(focused);
+    const shown = new Map(items.map((item) => [item.dataset.name, item]));
+    const row = [...rows.slice(at), ...rows.slice(0, at).reverse()]
+        .map((old) => shown.get(old.dataset.name))
+        .find(Boolean);
+    const target = row ? row.querySelectorAll('a, button')[control] : filePicker;
+    target.focus({ preventScroll: true });
+}
+
 // The old rows stay until the new ones are here, so the page neither flickers nor jumps.
 window.loadFiles = function () {
     const request = ++listRequest;
@@ -325,10 +346,10 @@ window.loadFiles = function () {
 
         // Update usage bar from the same response (no separate counter).
         updateUsage(data.totalBytes, data.maxBytes);
-        fileList.replaceChildren(...(data.files.length ? data.files.map(fileRow) : [listMessage("No files uploaded")]));
+        showList(data.files.length ? data.files.map(fileRow) : [listMessage("No files uploaded")]);
     }).catch((err) => {
         if (request !== listRequest) return;
-        fileList.replaceChildren(listMessage("Error loading files: " + err.message), ...fileList.querySelectorAll('.file-row'));
+        showList([listMessage("Error loading files: " + err.message), ...fileList.querySelectorAll('.file-row')]);
     });
 };
 
