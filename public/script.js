@@ -233,8 +233,17 @@ document.addEventListener('visibilitychange', () => {
 connect();
 
 // ---- Files ----
+// Isolate a file name's text direction so an RTL name can't pull adjacent size, percentage,
+// punctuation or error text into its run (or let an LTR container split its own parentheses).
+function bdi(text) {
+    const el = document.createElement('bdi');
+    el.textContent = text;
+    return el;
+}
+
 window.deleteFile = function (fileName) {
-    if (!confirm(`Are you sure you want to delete ${fileName}?`)) return;
+    // Plain-text equivalent of <bdi> (FSI…PDI) for the native confirm dialog.
+    if (!confirm(`Are you sure you want to delete \u2068${fileName}\u2069?`)) return;
 
     // No success message: the server's `files` event removes the row on every open page.
     fetch('/api/files/' + encodeURIComponent(fileName), { method: 'DELETE' })
@@ -266,7 +275,7 @@ function fileRow(file) {
         : formatSize(file.size);
     const nameLink = document.createElement('a');
     nameLink.href = fileUrl + '?inline=1';
-    nameLink.textContent = file.name;
+    nameLink.appendChild(bdi(file.name));
     // The server says which types it will show. Those open in a new tab, so this page
     // (and any unsent text) stays put; the rest download without a blank tab.
     if (file.inline) {
@@ -378,9 +387,11 @@ async function uploadFiles(files) {
     for (let i = 0; i < uploadQueue.length; i++) {
         const file = uploadQueue[i];
         const showProgress = (percent) => {
-            const text = `${i + 1} of ${uploadQueue.length}: ${file.name}`;
+            const prefix = `${i + 1} of ${uploadQueue.length}: `;
             // Screen readers announce every write to this text, so write it only when it changes.
-            if (statusText.textContent !== text) statusText.textContent = text;
+            if (statusText.textContent !== prefix + file.name) {
+                statusText.replaceChildren(prefix, bdi(file.name));
+            }
             statusPercent.textContent = `, ${percent}%`;
         };
         showProgress(0);
@@ -388,14 +399,21 @@ async function uploadFiles(files) {
             if (file.size > await freeBytes()) throw new Error('not enough free space');
             await putFile(file, showProgress);
         } catch (err) {
-            failed.push(`${file.name} (${err.message})`);
+            failed.push({ name: file.name, reason: err.message });
         }
     }
     // Status line only: a blocking alert() would also pause the SSE handler.
     statusPercent.textContent = '';
-    statusText.textContent = failed.length
-        ? `Uploaded ${uploadQueue.length - failed.length} of ${uploadQueue.length}. Failed: ${failed.join(', ')}`
-        : 'Upload complete';
+    if (failed.length) {
+        const parts = [`Uploaded ${uploadQueue.length - failed.length} of ${uploadQueue.length}. Failed: `];
+        failed.forEach(({ name, reason }, idx) => {
+            if (idx) parts.push(', ');
+            parts.push(bdi(name), ` (${reason})`);
+        });
+        statusText.replaceChildren(...parts);
+    } else {
+        statusText.textContent = 'Upload complete';
+    }
     uploadQueue.length = 0;
     uploading = false;
 }
