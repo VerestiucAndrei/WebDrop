@@ -83,11 +83,12 @@ window.addEventListener('pagehide', () => {
 
 // Takes over the newest text a closed page left. Older ones of closed pages are deleted: the
 // newer text replaces the shared one anyway. Open pages' texts are theirs to send.
-async function takeUnsent() {
+async function takeUnsent(departure) {
+    // Left while waiting for its turn: claim nothing, or the restore `pageshow` started couldn't.
+    if (departure !== departures) return;
     const ids = Object.keys(localStorage)
         .filter((key) => key.startsWith(UNSENT))
         .map((key) => key.slice(UNSENT.length));
-    const departure = departures;
     const closed = await Promise.all(ids.map((id) => claim(id)));
     if (departure !== departures) return; // left meanwhile: `pageshow` starts this again
     // Read only now: until its page is gone, a stored text may still change or be confirmed.
@@ -110,7 +111,8 @@ async function restore() {
     try {
         // One page at a time: two opening together could each take one of two leftovers, and
         // send the older one last.
-        const left = await navigator.locks.request('webdrop-restore', { signal: giveUpAfter(3000) }, takeUnsent);
+        const left = await navigator.locks.request('webdrop-restore', { signal: giveUpAfter(3000) },
+            () => takeUnsent(departure));
         if (left && departure === departures) {
             clientId = left.id;
             version = left.seq;
